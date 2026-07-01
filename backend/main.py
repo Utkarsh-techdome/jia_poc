@@ -4,9 +4,15 @@ FastAPI server orchestrating the AI interview pipeline.
 Flow per turn:
   1. Browser records audio, sends as binary WebSocket message
   2. STT transcribes (faster-whisper)
-  3. LLM streams response tokens (OpenRouter)
+  3. LLM streams response tokens (OpenRouter / llamacpp)
   4. Each completed sentence -> TTS (Kokoro) -> sent as binary to browser
   5. Browser plays audio chunks in order, animates avatar from amplitude
+
+State management (JIA mode):
+  When the JIA backend passes a `questions` array in the start message,
+  InterviewSession tracks which question to ask next and injects a hard
+  directive into every LLM call.  The model cannot re-ask or skip questions
+  regardless of conversation length.
 """
 import os
 import re
@@ -26,6 +32,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import stt
 import llm
 import tts
+import wav2lip_bridge
 from prompts import build_messages
 
 logging.basicConfig(
@@ -42,10 +49,19 @@ async def lifespan(app: FastAPI):
     logger.info("AI Interview POC backend ready.")
     backend = os.getenv("LLM_BACKEND", "openrouter").lower()
     if backend == "llamacpp":
-        logger.info(f"LLM backend: llamacpp @ {os.getenv('LLAMA_BASE_URL', 'https://assetid-65.tail55f76c.ts.net/v1')}  model: {os.getenv('LLAMA_MODEL', 'LFM2.5-8B-A1B-Q5_K_M.gguf')}")
+        logger.info(
+            f"LLM backend: llamacpp @ {os.getenv('LLAMA_BASE_URL')}  "
+            f"model: {os.getenv('LLAMA_MODEL')}"
+        )
     else:
-        logger.info(f"LLM backend: openrouter  model: {os.getenv('LLM_MODEL', 'meta-llama/llama-3.3-70b-instruct')}")
-    logger.info(f"Whisper: {os.getenv('WHISPER_MODEL')} on {os.getenv('WHISPER_DEVICE')}")
+        logger.info(
+            f"LLM backend: openrouter  "
+            f"model: {os.getenv('LLM_MODEL', 'meta-llama/llama-3.3-70b-instruct')}"
+        )
+    logger.info(
+        f"Whisper: {stt.WHISPER_MODEL} on {stt.WHISPER_DEVICE} "
+        f"(compute={stt.WHISPER_COMPUTE_TYPE})"
+    )
     logger.info(f"Kokoro voice: {os.getenv('KOKORO_VOICE')}")
     logger.info("=" * 60)
     yield
@@ -53,7 +69,6 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
-# Allow Vite dev server
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -68,32 +83,23 @@ def health():
     return {"status": "ok"}
 
 
-# Split text into sentences for incremental TTS
 SENTENCE_END_RE = re.compile(r'(?<=[.!?])\s+(?=[A-Z"\'])|(?<=[.!?])$')
 
 
 def _split_sentences(buffer: str) -> tuple[list[str], str]:
-    """
-    Pull complete sentences out of a streaming buffer.
-    Returns (complete_sentences, remaining_buffer).
-    """
     parts = SENTENCE_END_RE.split(buffer)
     if len(parts) <= 1:
         return [], buffer
-    # All except last are complete
     complete = [p.strip() for p in parts[:-1] if p.strip()]
     remaining = parts[-1]
     return complete, remaining
 
 
 async def _safe_send_text(ws: WebSocket, payload: dict) -> bool:
-    """Send JSON, swallowing errors if the client has gone away. Returns ok."""
     try:
         await ws.send_text(json.dumps(payload))
         return True
     except (WebSocketDisconnect, RuntimeError):
-        # RuntimeError covers 'Cannot call "send" once a close message has been
-        # sent' — i.e. the client disconnected mid-turn. Nothing to do.
         return False
 
 
@@ -105,8 +111,7 @@ async def _safe_send_bytes(ws: WebSocket, data: bytes) -> bool:
         return False
 
 
-async def _synthesize_and_send(ws: WebSocket, sentence: str):
-    """Synthesize one sentence and send to client. Never raises."""
+async def _synthesize_and_send(ws: WebSocket, sentence: str, send_lock: asyncio.Lock):
     if not sentence.strip():
         return
     t0 = time.perf_counter()
@@ -116,10 +121,90 @@ async def _synthesize_and_send(ws: WebSocket, sentence: str):
         return
     dt = (time.perf_counter() - t0) * 1000
     logger.info(f"TTS '{sentence[:40]}...' -> {len(wav_bytes)} bytes in {dt:.0f}ms")
+    # Serialize sends: concurrent TTS tasks must not interleave frames on the socket.
+    async with send_lock:
+        if await _safe_send_text(ws, {"type": "tts_chunk_start", "text": sentence}):
+            await _safe_send_bytes(ws, wav_bytes)
 
-    # Marker first so the frontend knows audio is coming, then the audio.
-    if await _safe_send_text(ws, {"type": "tts_chunk_start", "text": sentence}):
-        await _safe_send_bytes(ws, wav_bytes)
+
+class InterviewSession:
+    """Per-connection state for a structured interview session.
+
+    When questions are provided via the start message, the session tracks
+    which question to ask next and injects a hard directive into every LLM
+    call so the model cannot re-ask or skip questions regardless of how long
+    the conversation history grows.
+
+    Without questions (standalone POC frontend), the session falls back to
+    the original LLM-driven behaviour — no state injection, no index tracking.
+    """
+
+    _DEFAULT_GREETING = (
+        "Hi! Thanks for joining today. To start, could you tell me a "
+        "bit about yourself and your background?"
+    )
+
+    def __init__(self):
+        self.history: list[dict] = []
+        self.system_prompt: str | None = None
+        self.greeting: str = self._DEFAULT_GREETING
+        self.questions: list[str] = []
+        self.current_idx: int = 0
+        self.send_lock: asyncio.Lock = asyncio.Lock()
+
+    def configure(self, msg: dict) -> None:
+        """Parse a start message and populate session config."""
+        self.system_prompt = msg.get("system_prompt") or None
+        self.greeting = msg.get("greeting") or self.greeting
+        raw = msg.get("questions") or []
+        self.questions = [
+            (q if isinstance(q, str) else q.get("text", "")).strip()
+            for q in raw
+            if q
+        ]
+        logger.info(
+            f"Session configured — {len(self.questions)} questions, "
+            f"system_prompt={'yes' if self.system_prompt else 'no'}"
+        )
+
+    def current_question(self) -> str | None:
+        if self.questions and self.current_idx < len(self.questions):
+            return self.questions[self.current_idx]
+        return None
+
+    def advance(self) -> None:
+        if self.current_idx < len(self.questions):
+            self.current_idx += 1
+            logger.info(
+                f"Question advanced → {self.current_idx}/{len(self.questions)}"
+            )
+
+    def is_complete(self) -> bool:
+        return bool(self.questions) and self.current_idx >= len(self.questions)
+
+    def build_llm_messages(self, user_text: str) -> list[dict]:
+        messages = build_messages(
+            self.history[:-1], user_text, system_prompt=self.system_prompt
+        )
+        q = self.current_question()
+        if q:
+            messages.append({
+                "role": "system",
+                "content": (
+                    "[INTERVIEWER DIRECTIVE — follow exactly] "
+                    "Briefly acknowledge the candidate's response in one sentence. "
+                    f"Then ask this question word for word, exactly as written, with no rephrasing or additions: \"{q}\""
+                ),
+            })
+        elif self.is_complete():
+            messages.append({
+                "role": "system",
+                "content": (
+                    "[INTERVIEWER DIRECTIVE] All questions have been covered. "
+                    "Thank the candidate warmly and close the interview."
+                ),
+            })
+        return messages
 
 
 @app.websocket("/ws")
@@ -127,13 +212,11 @@ async def interview_socket(ws: WebSocket):
     await ws.accept()
     logger.info("Client connected.")
 
-    history: list[dict] = []
-    session_system_prompt = None
-    greeting = "Hi! Thanks for joining today. To start, could you tell me a bit about yourself and your background?"
+    session = InterviewSession()
     pending_audio = None
 
-    # Peek at the first message.  JIA sends {"type":"start"} immediately before
-    # any audio so we can pick up the system prompt and greeting it provides.
+    # Peek at the first message. JIA sends {"type":"start"} immediately before
+    # any audio so we can pick up the system prompt, greeting, and questions.
     # The PoC's own React frontend sends audio straight away, so we time-out
     # after 2 s and fall back to defaults in that case.
     try:
@@ -143,11 +226,11 @@ async def interview_socket(ws: WebSocket):
                 try:
                     ctrl = json.loads(first_msg["text"])
                     if ctrl.get("type") == "start":
-                        session_system_prompt = ctrl.get("system_prompt") or None
-                        greeting = ctrl.get("greeting") or greeting
+                        session.configure(ctrl)
                         logger.info(
-                            f"Session start received: system_prompt={'yes' if session_system_prompt else 'no'}, "
-                            f"greeting={greeting[:60]!r}"
+                            f"Session start received: "
+                            f"system_prompt={'yes' if session.system_prompt else 'no'}, "
+                            f"greeting={session.greeting[:60]!r}"
                         )
                 except json.JSONDecodeError:
                     pass
@@ -156,10 +239,9 @@ async def interview_socket(ws: WebSocket):
     except asyncio.TimeoutError:
         logger.info("No start message within 2 s — using defaults")
 
-    # Send initial greeting
-    history.append({"role": "assistant", "content": greeting})
-    await _safe_send_text(ws, {"type": "ai_text", "text": greeting})
-    await _synthesize_and_send(ws, greeting)
+    session.history.append({"role": "assistant", "content": session.greeting})
+    await _safe_send_text(ws, {"type": "ai_text", "text": session.greeting})
+    await _synthesize_and_send(ws, session.greeting, session.send_lock)
     await _safe_send_text(ws, {"type": "turn_end"})
 
     async def _handle_audio(audio_bytes: bytes):
@@ -176,14 +258,17 @@ async def interview_socket(ws: WebSocket):
 
         if not user_text:
             logger.info("STT returned empty — skipping turn silently")
-            return  # don't flood the client with "I didn't catch that"
+            return
 
-        await _safe_send_text(ws, {
+        ok = await _safe_send_text(ws, {
             "type": "user_text",
             "text": user_text,
             "stt_ms": round(stt_ms),
         })
-        history.append({"role": "user", "content": user_text})
+        if not ok:
+            logger.info("Client disconnected during STT — aborting turn")
+            return
+        session.history.append({"role": "user", "content": user_text})
 
         t0 = time.perf_counter()
         first_token_ms = None
@@ -193,7 +278,7 @@ async def interview_socket(ws: WebSocket):
 
         try:
             async for token in llm.stream_completion(
-                build_messages(history[:-1], user_text, system_prompt=session_system_prompt)
+                session.build_llm_messages(user_text)
             ):
                 if first_token_ms is None:
                     first_token_ms = (time.perf_counter() - t0) * 1000
@@ -204,11 +289,15 @@ async def interview_socket(ws: WebSocket):
 
                 sentences, buffer = _split_sentences(buffer)
                 for sent in sentences:
-                    task = asyncio.create_task(_synthesize_and_send(ws, sent))
+                    task = asyncio.create_task(
+                        _synthesize_and_send(ws, sent, session.send_lock)
+                    )
                     tts_tasks.append(task)
 
             if buffer.strip():
-                task = asyncio.create_task(_synthesize_and_send(ws, buffer.strip()))
+                task = asyncio.create_task(
+                    _synthesize_and_send(ws, buffer.strip(), session.send_lock)
+                )
                 tts_tasks.append(task)
 
         except Exception as e:
@@ -216,17 +305,23 @@ async def interview_socket(ws: WebSocket):
             await _safe_send_text(ws, {"type": "error", "message": f"LLM error: {e}"})
             return
 
-        # Wait for all in-flight TTS sends to complete before moving on.
         if tts_tasks:
             results = await asyncio.gather(*tts_tasks, return_exceptions=True)
             for r in results:
                 if isinstance(r, Exception):
                     logger.error(f"TTS task raised: {r!r}")
 
-        history.append({"role": "assistant", "content": full_response})
-        logger.info(f"AI: {full_response!r}")
+        session.history.append({"role": "assistant", "content": full_response})
+        session.advance()
+        logger.info(
+            f"AI: {full_response!r}  "
+            f"[q={session.current_idx}/{len(session.questions)}]"
+        )
         await _safe_send_text(ws, {"type": "ai_text_final", "text": full_response})
         await _safe_send_text(ws, {"type": "turn_end"})
+
+        if session.is_complete():
+            await _safe_send_text(ws, {"type": "interview_complete"})
 
     # Process any audio that arrived before the greeting (PoC frontend only)
     if pending_audio:
@@ -248,14 +343,21 @@ async def interview_socket(ws: WebSocket):
                 except json.JSONDecodeError:
                     continue
                 if ctrl.get("type") == "reset":
-                    history.clear()
-                    history.append({"role": "assistant", "content": greeting})
-                    await _safe_send_text(ws, {"type": "ai_text", "text": greeting})
-                    await _synthesize_and_send(ws, greeting)
+                    session.history.clear()
+                    session.current_idx = 0
+                    session.history.append(
+                        {"role": "assistant", "content": session.greeting}
+                    )
+                    await _safe_send_text(
+                        ws, {"type": "ai_text", "text": session.greeting}
+                    )
+                    await _synthesize_and_send(ws, session.greeting, session.send_lock)
                     await _safe_send_text(ws, {"type": "turn_end"})
                 elif ctrl.get("type") == "start":
-                    # Late-arriving start — update the system prompt for next turn
-                    session_system_prompt = ctrl.get("system_prompt") or session_system_prompt
+                    # Late-arriving start — update system prompt for next turn
+                    session.system_prompt = (
+                        ctrl.get("system_prompt") or session.system_prompt
+                    )
 
     except WebSocketDisconnect:
         logger.info("Client disconnected.")

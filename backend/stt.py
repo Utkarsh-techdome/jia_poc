@@ -115,10 +115,18 @@ def transcribe_audio(audio_bytes: bytes) -> str:
     try:
         segments, info = model.transcribe(
             tmp_path,
-            beam_size=1,           # Greedy decoding = faster
-            vad_filter=True,        # Skip silence
+            beam_size=3,
+            vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 500},
-            language="en",          # Set to None for auto-detect (slower)
+            language="en",
+            initial_prompt=(
+                "Interview with a software engineer. Topics include system design, "
+                "APIs, databases, microservices, machine learning, Python, Kubernetes, "
+                "vector embeddings, and cloud infrastructure."
+            ),
+            condition_on_previous_text=False,  # prevents error cascades across segments
+            no_speech_threshold=0.6,
+            compression_ratio_threshold=2.2,
         )
         text = " ".join(seg.text.strip() for seg in segments).strip()
         logger.info(f"Transcribed: {text!r}")

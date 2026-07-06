@@ -32,7 +32,6 @@ from fastapi.middleware.cors import CORSMiddleware
 import stt
 import llm
 import tts
-import wav2lip_bridge
 from prompts import build_messages
 
 logging.basicConfig(

@@ -182,18 +182,31 @@ class InterviewSession:
     def is_complete(self) -> bool:
         return bool(self.questions) and self.current_idx >= len(self.questions)
 
+    _MANAGED_SYSTEM_PROMPT = (
+        "You are a professional job interviewer conducting a spoken interview. "
+        "Ask one question at a time and wait for the candidate to answer. "
+        "Keep responses short and conversational — this is voice, not chat. "
+        "Never use markdown, bullet points, or special formatting."
+    )
+
     def build_llm_messages(self, user_text: str) -> list[dict]:
+        # When questions are managed externally, use the minimal persona so the
+        # LLM never sees the full question list and cannot dump them all at once.
+        system = self._MANAGED_SYSTEM_PROMPT if self.questions else self.system_prompt
         messages = build_messages(
-            self.history[:-1], user_text, system_prompt=self.system_prompt
+            self.history[:-1], user_text, system_prompt=system
         )
         q = self.current_question()
         if q:
             messages.append({
                 "role": "system",
                 "content": (
-                    "[INTERVIEWER DIRECTIVE — follow exactly] "
-                    "Briefly acknowledge the candidate's response in one sentence. "
-                    f"Then ask this question word for word, exactly as written, with no rephrasing or additions: \"{q}\""
+                    "[INTERVIEWER DIRECTIVE — follow exactly, then STOP] "
+                    "Output exactly two parts and nothing else: "
+                    "(1) One short filler phrase only — e.g. 'Thank you.' or 'Got it.' or 'Understood.' — "
+                    "do NOT summarize or reference what the candidate said. "
+                    f"(2) This question, word for word, with zero changes: \"{q}\" "
+                    "Do NOT ask any other question. Do NOT add closing remarks. STOP after the question."
                 ),
             })
         elif self.is_complete():
@@ -274,7 +287,6 @@ async def interview_socket(ws: WebSocket):
         first_token_ms = None
         buffer = ""
         full_response = ""
-        tts_tasks: list[asyncio.Task] = []
 
         try:
             async for token in llm.stream_completion(
@@ -289,27 +301,15 @@ async def interview_socket(ws: WebSocket):
 
                 sentences, buffer = _split_sentences(buffer)
                 for sent in sentences:
-                    task = asyncio.create_task(
-                        _synthesize_and_send(ws, sent, session.send_lock)
-                    )
-                    tts_tasks.append(task)
+                    await _synthesize_and_send(ws, sent, session.send_lock)
 
             if buffer.strip():
-                task = asyncio.create_task(
-                    _synthesize_and_send(ws, buffer.strip(), session.send_lock)
-                )
-                tts_tasks.append(task)
+                await _synthesize_and_send(ws, buffer.strip(), session.send_lock)
 
         except Exception as e:
             logger.exception("LLM failed")
             await _safe_send_text(ws, {"type": "error", "message": f"LLM error: {e}"})
             return
-
-        if tts_tasks:
-            results = await asyncio.gather(*tts_tasks, return_exceptions=True)
-            for r in results:
-                if isinstance(r, Exception):
-                    logger.error(f"TTS task raised: {r!r}")
 
         session.history.append({"role": "assistant", "content": full_response})
         session.advance()

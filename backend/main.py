@@ -32,7 +32,13 @@ from fastapi.middleware.cors import CORSMiddleware
 import stt
 import llm
 import tts
+import tavus
+import musetalk_bridge
+import wav2lip_bridge
 from prompts import build_messages
+
+AVATAR_MODE = os.getenv("AVATAR_MODE", "svg").lower()
+VIDEO_AVATAR_BRIDGES = {"musetalk": musetalk_bridge, "wav2lip": wav2lip_bridge}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -62,6 +68,7 @@ async def lifespan(app: FastAPI):
         f"(compute={stt.WHISPER_COMPUTE_TYPE})"
     )
     logger.info(f"Kokoro voice: {os.getenv('KOKORO_VOICE')}")
+    logger.info(f"Avatar mode: {AVATAR_MODE}")
     logger.info("=" * 60)
     yield
 
@@ -120,10 +127,23 @@ async def _synthesize_and_send(ws: WebSocket, sentence: str, send_lock: asyncio.
         return
     dt = (time.perf_counter() - t0) * 1000
     logger.info(f"TTS '{sentence[:40]}...' -> {len(wav_bytes)} bytes in {dt:.0f}ms")
+
+    payload = wav_bytes
+    bridge = VIDEO_AVATAR_BRIDGES.get(AVATAR_MODE)
+    if bridge:
+        t1 = time.perf_counter()
+        video_bytes = await bridge.generate_video(wav_bytes)
+        if not video_bytes:
+            logger.warning(f"{AVATAR_MODE} render failed for: {sentence[:60]!r}")
+            return
+        dt2 = (time.perf_counter() - t1) * 1000
+        logger.info(f"{AVATAR_MODE} '{sentence[:40]}...' -> {len(video_bytes)} bytes in {dt2:.0f}ms")
+        payload = video_bytes
+
     # Serialize sends: concurrent TTS tasks must not interleave frames on the socket.
     async with send_lock:
         if await _safe_send_text(ws, {"type": "tts_chunk_start", "text": sentence}):
-            await _safe_send_bytes(ws, wav_bytes)
+            await _safe_send_bytes(ws, payload)
 
 
 class InterviewSession:
@@ -150,6 +170,7 @@ class InterviewSession:
         self.questions: list[str] = []
         self.current_idx: int = 0
         self.send_lock: asyncio.Lock = asyncio.Lock()
+        self.tavus_conversation_id: str | None = None
 
     def configure(self, msg: dict) -> None:
         """Parse a start message and populate session config."""
@@ -227,29 +248,41 @@ async def interview_socket(ws: WebSocket):
     session = InterviewSession()
     pending_audio = None
 
-    # Peek at the first message. JIA sends {"type":"start"} immediately before
-    # any audio so we can pick up the system prompt, greeting, and questions.
-    # The PoC's own React frontend sends audio straight away, so we time-out
-    # after 2 s and fall back to defaults in that case.
-    try:
-        first_msg = await asyncio.wait_for(ws.receive(), timeout=2.0)
-        if first_msg.get("type") != "websocket.disconnect":
-            if "text" in first_msg and first_msg["text"]:
-                try:
-                    ctrl = json.loads(first_msg["text"])
-                    if ctrl.get("type") == "start":
-                        session.configure(ctrl)
-                        logger.info(
-                            f"Session start received: "
-                            f"system_prompt={'yes' if session.system_prompt else 'no'}, "
-                            f"greeting={session.greeting[:60]!r}"
-                        )
-                except json.JSONDecodeError:
-                    pass
-            elif "bytes" in first_msg and first_msg["bytes"]:
-                pending_audio = first_msg["bytes"]
-    except asyncio.TimeoutError:
-        logger.info("No start message within 2 s — using defaults")
+    # Wait for the frontend's explicit {"type":"start"} — sent when the user
+    # clicks the mic button — before doing anything else. This is what gates
+    # the greeting (and, in Tavus mode, conversation creation) behind that
+    # click instead of firing automatically as soon as the socket opens.
+    first_msg = await ws.receive()
+    if first_msg.get("type") != "websocket.disconnect":
+        if "text" in first_msg and first_msg["text"]:
+            try:
+                ctrl = json.loads(first_msg["text"])
+                if ctrl.get("type") == "start":
+                    session.configure(ctrl)
+                    logger.info(
+                        f"Session start received: "
+                        f"system_prompt={'yes' if session.system_prompt else 'no'}, "
+                        f"greeting={session.greeting[:60]!r}"
+                    )
+            except json.JSONDecodeError:
+                pass
+        elif "bytes" in first_msg and first_msg["bytes"]:
+            pending_audio = first_msg["bytes"]
+
+    if AVATAR_MODE == "tavus":
+        conv = await tavus.create_conversation()
+        if conv and conv.get("conversation_url"):
+            session.tavus_conversation_id = conv["conversation_id"]
+            await _safe_send_text(ws, {
+                "type": "tavus_ready",
+                "conversation_url": conv["conversation_url"],
+            })
+    elif AVATAR_MODE in VIDEO_AVATAR_BRIDGES:
+        # No handshake needed (no external service) — just tell the frontend
+        # to route incoming binary frames to the video player instead of the
+        # WAV audio player. First render will be slow (worker cold start +
+        # one-time avatar/face preparation happen lazily on the first sentence).
+        await _safe_send_text(ws, {"type": "video_avatar_ready"})
 
     session.history.append({"role": "assistant", "content": session.greeting})
     await _safe_send_text(ws, {"type": "ai_text", "text": session.greeting})
@@ -366,6 +399,9 @@ async def interview_socket(ws: WebSocket):
             await ws.close()
         except Exception:
             pass
+    finally:
+        if session.tavus_conversation_id:
+            await tavus.end_conversation(session.tavus_conversation_id)
 
 
 if __name__ == "__main__":

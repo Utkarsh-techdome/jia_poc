@@ -1,4 +1,6 @@
 import Avatar from './components/Avatar.jsx'
+import TavusAvatar from './components/TavusAvatar.jsx'
+import AvatarVideo from './components/AvatarVideo.jsx'
 import Transcript from './components/Transcript.jsx'
 import Controls from './components/Controls.jsx'
 import { useInterview } from './hooks/useInterview.js'
@@ -6,7 +8,8 @@ import { useInterview } from './hooks/useInterview.js'
 export default function App() {
   const {
     status, transcript, error, amplitude, micLevel, partialAI,
-    micOn, toggleMic, reset,
+    micOn, toggleMic, reset, conversationUrl, tavusRef,
+    videoAvatarMode, avatarVideoRef, finishAiTurn,
   } = useInterview()
 
   return (
@@ -23,7 +26,11 @@ export default function App() {
 
       <main className="main">
         <section className="avatar-col">
-          <Avatar status={status} amplitude={amplitude} />
+          {videoAvatarMode
+            ? <AvatarVideo ref={avatarVideoRef} status={status} onPlaybackEnd={finishAiTurn} />
+            : conversationUrl
+              ? <TavusAvatar ref={tavusRef} conversationUrl={conversationUrl} status={status} />
+              : <Avatar status={status} amplitude={amplitude} />}
         </section>
 
         <section className="transcript-col">

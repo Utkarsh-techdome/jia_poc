@@ -28,40 +28,54 @@ export function useInterview() {
   const [micLevel, setMicLevel] = useState(0)         // your live mic level
   const [partialAI, setPartialAI] = useState('')      // currently speaking sentence
   const [micOn, setMicOn] = useState(false)
+  const [conversationUrl, setConversationUrl] = useState(null)  // Tavus avatar mode, if enabled
+  const [videoAvatarMode, setVideoAvatarMode] = useState(false) // MuseTalk/Wav2Lip avatar mode, if enabled
 
   const wsRef = useRef(null)
   const recorderRef = useRef(null)
   const vadRef = useRef(null)
   const playerRef = useRef(null)
+  const tavusRef = useRef(null)
+  const avatarVideoRef = useRef(null)
   const pendingSentenceTextRef = useRef('')
   const pendingFullTextRef = useRef('')
   const capturingRef = useRef(false)   // are we recording the user right now?
   const statusRef = useRef('connecting')
   const micOnRef = useRef(false)
   const closeTimerRef = useRef(null)   // deferred WS close (StrictMode guard)
+  const conversationUrlRef = useRef(null)   // Tavus mode flag, readable from the WS closure
+  const videoAvatarModeRef = useRef(false)  // MuseTalk/Wav2Lip mode flag, readable from the WS closure
 
   // Keep refs of reactive values so stable callbacks (VAD/WS) read the latest.
   useEffect(() => { statusRef.current = status }, [status])
   useEffect(() => { micOnRef.current = micOn }, [micOn])
+  useEffect(() => { conversationUrlRef.current = conversationUrl }, [conversationUrl])
+  useEffect(() => { videoAvatarModeRef.current = videoAvatarMode }, [videoAvatarMode])
+
+  // Shared "AI finished speaking" logic. In SVG/video-avatar mode this fires
+  // from the local player's onPlaybackEnd (real playback, real 'ended'
+  // event); in Tavus mode there's no local playback to hook, so it fires on
+  // the backend's turn_end message instead (see ws.onmessage below).
+  const finishAiTurn = useCallback(() => {
+    vadRef.current?.setAiSpeaking(false)
+    // Commit the full AI response to the transcript now that audio is done,
+    // so it never overlaps with the partialAI sentence display.
+    if (pendingFullTextRef.current) {
+      const text = pendingFullTextRef.current
+      pendingFullTextRef.current = ''
+      setTranscript((t) => [...t, { role: 'assistant', text }])
+    }
+    setPartialAI('')
+    setStatus('idle')
+  }, [])
 
   // ---- Setup audio player once ----
   useEffect(() => {
     const player = new QueuedAudioPlayer()
     player.onAmplitudeChange = setAmplitude
-    player.onPlaybackEnd = () => {
-      vadRef.current?.setAiSpeaking(false)
-      // Commit the full AI response to the transcript now that audio is done,
-      // so it never overlaps with the partialAI sentence display.
-      if (pendingFullTextRef.current) {
-        const text = pendingFullTextRef.current
-        pendingFullTextRef.current = ''
-        setTranscript((t) => [...t, { role: 'assistant', text }])
-      }
-      setPartialAI('')
-      setStatus('idle')
-    }
+    player.onPlaybackEnd = finishAiTurn
     playerRef.current = player
-  }, [])
+  }, [finishAiTurn])
 
   // ---- WebSocket connection ----
   useEffect(() => {
@@ -105,7 +119,17 @@ export function useInterview() {
         if (pendingSentenceTextRef.current) {
           setPartialAI(pendingSentenceTextRef.current)
         }
-        await playerRef.current.enqueue(evt.data)
+        if (videoAvatarModeRef.current) {
+          // MuseTalk/Wav2Lip mode: the backend already rendered a lip-synced
+          // MP4 for this sentence — play it directly, no local audio decoding needed.
+          avatarVideoRef.current?.enqueue(evt.data)
+        } else if (conversationUrlRef.current) {
+          // Tavus mode: relay audio into the Daily room instead of playing it
+          // locally — the replica's rendered video carries the audio.
+          tavusRef.current?.pushAudio(evt.data)
+        } else {
+          await playerRef.current.enqueue(evt.data)
+        }
         return
       }
 
@@ -129,6 +153,19 @@ export function useInterview() {
           pendingFullTextRef.current = msg.text
           break
         case 'turn_end':
+          // In Tavus mode there's no local playback to signal completion, so
+          // treat the backend's turn_end as the end of the AI's turn. Also
+          // closes out the current Tavus inference (see tavus.js endTurn).
+          if (conversationUrlRef.current) {
+            tavusRef.current?.endTurn()
+            finishAiTurn()
+          }
+          break
+        case 'tavus_ready':
+          setConversationUrl(msg.conversation_url)
+          break
+        case 'video_avatar_ready':
+          setVideoAvatarMode(true)
           break
         case 'error':
           // e.g. "I didn't catch that" — just re-arm and keep going.
@@ -177,12 +214,19 @@ export function useInterview() {
   const handleSpeechStart = useCallback(() => {
     if (statusRef.current === 'thinking') return  // don't capture while waiting for AI
     // Barge-in: if the AI is speaking, cut it off and listen.
-    if (playerRef.current?.active) {
-      playerRef.current.clear()
+    if (playerRef.current?.active || avatarVideoRef.current?.active) {
+      playerRef.current?.clear()
+      avatarVideoRef.current?.clear()
       // We cleared playback ourselves, so onPlaybackEnd won't fire — drop the
       // VAD back to normal sensitivity for the rest of this utterance.
       vadRef.current?.setAiSpeaking(false)
       setPartialAI('')
+    }
+    if (conversationUrlRef.current) {
+      // Tavus mode: drop any not-yet-sent sentences so they don't keep
+      // talking over the user. (Whatever's already mid-render on Tavus's
+      // side can't be recalled — there's no local playback to stop.)
+      tavusRef.current?.clear()
     }
     if (!recorderRef.current.isCapturing) {
       recorderRef.current.startCapture()
@@ -215,7 +259,7 @@ export function useInterview() {
         onLevel: setMicLevel,
         speechThreshold: 0.10,    // base sensitivity (mic quiet, AI not talking)
         bargeInThreshold: 0.20,   // must be louder to interrupt the AI mid-sentence
-        silenceMs: 1100,
+        silenceMs: 2000,
         minSpeechMs: 250,
         startSpeechMs: 180,       // sustain above threshold this long before a turn starts
       })
@@ -252,6 +296,7 @@ export function useInterview() {
   const reset = useCallback(() => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return
     playerRef.current?.clear()
+    avatarVideoRef.current?.clear()
     capturingRef.current = false
     if (recorderRef.current?.isCapturing) recorderRef.current.stopCapture()
     setTranscript([])
@@ -277,5 +322,10 @@ export function useInterview() {
     micOn,
     toggleMic,
     reset,
+    conversationUrl,
+    tavusRef,
+    videoAvatarMode,
+    avatarVideoRef,
+    finishAiTurn,
   }
 }

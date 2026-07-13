@@ -103,6 +103,10 @@ def transcribe_audio(audio_bytes: bytes) -> str:
     """
     # Browser sends webm/ogg from MediaRecorder. Convert to wav for whisper.
     audio = AudioSegment.from_file(io.BytesIO(audio_bytes))
+    logger.info(
+        f"Decoded input: {audio.frame_rate}Hz, {audio.channels}ch, "
+        f"{audio.duration_seconds:.2f}s, dBFS={audio.dBFS:.1f}, max_dBFS={audio.max_dBFS:.1f}"
+    )
     # Whisper expects mono 16kHz
     audio = audio.set_channels(1).set_frame_rate(16000)
 

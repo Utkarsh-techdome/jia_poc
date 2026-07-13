@@ -1,0 +1,294 @@
+================================================================================
+  JIA POC — BACKEND SETUP REQUIREMENTS
+  AI Interview Pipeline: STT → LLM → TTS over WebSocket
+================================================================================
+
+
+--------------------------------------------------------------------------------
+1. SYSTEM REQUIREMENTS
+--------------------------------------------------------------------------------
+
+  OS          : Windows 10/11 (or Linux/WSL for the LLM server)
+  Python      : 3.10 or 3.11  (3.12+ not tested with faster-whisper)
+  RAM         : 8 GB minimum, 16 GB recommended
+  GPU         : NVIDIA GPU with CUDA 11.8+ recommended for Whisper (falls back
+                to CPU automatically if CUDA is unavailable)
+  VRAM        : 8 GB recommended if running the LLM locally via llama.cpp
+                (Qwen3-8B Q4 needs ~5.5 GB VRAM)
+
+
+--------------------------------------------------------------------------------
+2. EXTERNAL TOOL: ffmpeg
+--------------------------------------------------------------------------------
+
+  Required for audio format conversion (browser sends webm/ogg; Whisper needs wav).
+
+  Install (Windows, winget):
+    winget install Gyan.FFmpeg
+
+  Verify:
+    ffmpeg -version
+
+  The backend auto-detects the winget install location. If installed elsewhere,
+  set the environment variable:
+    FFMPEG_BIN=C:\path\to\ffmpeg\bin
+
+
+--------------------------------------------------------------------------------
+3. EXTERNAL TOOL: llama.cpp server  (skip if using OpenRouter cloud)
+--------------------------------------------------------------------------------
+
+  The LLM runs as a separate HTTP server that the backend connects to.
+  It can run on the same machine or a remote machine (e.g. a Linux box or WSL).
+
+  Install options:
+    - Pre-built binaries: https://github.com/ggerganov/llama.cpp/releases
+      Download the CUDA build: llama-<version>-bin-win-cuda-cu12.x.x-x64.zip
+    - Or build from source (see llama.cpp README)
+
+  Download a GGUF model:
+    Recommended: Qwen3-8B-128K-Q4_K_M.gguf (~5.2 GB)
+    Source: https://huggingface.co/bartowski/Qwen3-8B-128K-GGUF
+
+    Other options (smaller):
+      - LFM2.5-8B-A1B-Q5_K_M.gguf  (~5.8 GB)
+      - Llama-3.2-3B-Q8_0.gguf      (~3.3 GB)
+
+  Start llama-server (Linux/WSL example):
+    llama-server \
+      -m /path/to/Qwen3-8B-128K-Q4_K_M.gguf \
+      -ngl 999 \
+      -c 8192 \
+      --chat-template-kwargs '{"enable_thinking":false}' \
+      --reasoning-budget 0 \
+      --host 0.0.0.0 \
+      --port 8080
+
+  Start llama-server (Windows example):
+    llama-server.exe ^
+      -m D:\AI\models\Qwen3-8B-128K-Q4_K_M.gguf ^
+      -ngl 999 ^
+      -c 8192 ^
+      --host 0.0.0.0 ^
+      --port 8080
+
+  Flags explained:
+    -ngl 999      : offload all layers to GPU (use 0 for CPU-only)
+    -c 8192       : context size (tokens)
+    --host 0.0.0.0: accept connections from any interface
+    --reasoning-budget 0  : disable chain-of-thought for Qwen3 (faster responses)
+
+
+--------------------------------------------------------------------------------
+4. PYTHON ENVIRONMENT SETUP
+--------------------------------------------------------------------------------
+
+  Step 1 — Create a virtual environment:
+    cd jia_poc\backend
+    python -m venv venv
+
+  Step 2 — Activate it:
+    Windows:  venv\Scripts\activate
+    Linux:    source venv/bin/activate
+
+  Step 3 — Install dependencies:
+    pip install -r requirements.txt
+
+  Step 4 — Install CUDA-enabled faster-whisper (if you have an NVIDIA GPU):
+    pip install faster-whisper
+    pip install nvidia-cublas-cu12 nvidia-cudnn-cu12
+
+    Note: faster-whisper auto-detects CUDA at runtime. If CUDA is not found,
+    it falls back to CPU automatically — no code change needed.
+
+
+--------------------------------------------------------------------------------
+5. MODEL DOWNLOAD DETAILS
+--------------------------------------------------------------------------------
+
+  MODEL 1: Whisper (Speech-to-Text)
+  ----------------------------------
+  Library   : faster-whisper (CTranslate2 backend)
+  Runtime   : CUDA (float16) if GPU available, else CPU (int8)
+  Download  : AUTOMATIC on first run
+  Location  : %USERPROFILE%\.cache\huggingface\hub\  (Windows)
+              ~/.cache/huggingface/hub/              (Linux)
+  Sizes:
+    tiny    ~75 MB    (fastest, least accurate)
+    base    ~145 MB
+    small   ~480 MB   (recommended balance)
+    medium  ~1.5 GB   (best accuracy on CPU)
+    large-v3 ~3 GB    (most accurate, needs more VRAM)
+
+  Configure in .env:
+    WHISPER_MODEL=small
+
+  On first startup, faster-whisper will download the model automatically
+  from Hugging Face. Subsequent starts load from cache — no internet needed.
+
+
+  MODEL 2: Kokoro (Text-to-Speech)
+  ----------------------------------
+  Library   : kokoro-onnx (ONNX Runtime backend)
+  Runtime   : CPU via ONNX Runtime (no GPU needed)
+  Download  : AUTOMATIC on first run
+  Location  : jia_poc\backend\models\
+  Files:
+    kokoro-v1.0.onnx     ~310 MB  (synthesis model)
+    voices-v1.0.bin       ~230 MB  (voice embeddings)
+  Source    : https://github.com/thewh1teagle/kokoro-onnx/releases
+
+  Configure in .env:
+    KOKORO_VOICE=af_heart
+
+  Available voices:
+    Female: af_heart, af_bella, af_nicole, af_sarah
+    Male  : am_michael, am_adam, am_echo
+
+
+  MODEL 3: LLM (Language Model)
+  ----------------------------------
+  Two modes — choose one in .env:
+
+  Option A: llamacpp (local, recommended for privacy/cost)
+    The model file is downloaded manually by you (see Section 3).
+    The backend connects to the llama-server HTTP endpoint.
+    Configure in .env:
+      LLM_BACKEND=llamacpp
+      LLAMA_BASE_URL=http://localhost:8080/v1
+      LLAMA_MODEL=Qwen3-8B-128K-Q4_K_M.gguf
+
+  Option B: OpenRouter (cloud, no local GPU needed)
+    No download required. Uses cloud inference.
+    Get an API key from: https://openrouter.ai/keys
+    Configure in .env:
+      LLM_BACKEND=openrouter
+      OPENROUTER_API_KEY=sk-or-v1-...
+      LLM_MODEL=meta-llama/llama-3.3-70b-instruct
+
+
+--------------------------------------------------------------------------------
+6. ENVIRONMENT CONFIGURATION (.env)
+--------------------------------------------------------------------------------
+
+  File location: jia_poc\backend\.env
+
+  Full reference:
+
+    # LLM Backend: llamacpp or openrouter
+    LLM_BACKEND=llamacpp
+
+    # llama.cpp settings (if LLM_BACKEND=llamacpp)
+    LLAMA_BASE_URL=http://localhost:8080/v1
+    LLAMA_MODEL=Qwen3-8B-128K-Q4_K_M.gguf
+
+    # OpenRouter settings (if LLM_BACKEND=openrouter)
+    OPENROUTER_API_KEY=sk-or-v1-...
+    LLM_MODEL=meta-llama/llama-3.3-70b-instruct
+
+    # Whisper model size
+    WHISPER_MODEL=small
+
+    # Whisper device (leave unset for auto-detection)
+    # WHISPER_DEVICE=cpu
+
+    # TTS voice
+    KOKORO_VOICE=af_heart
+
+    # Pool sizes (instances loaded in parallel for concurrency)
+    WHISPER_POOL_SIZE=2
+    TTS_POOL_SIZE=2
+
+    # Server binding
+    HOST=0.0.0.0
+    PORT=8000
+
+    # ffmpeg path (only needed if winget auto-detect fails)
+    # FFMPEG_BIN=C:\path\to\ffmpeg\bin
+
+
+--------------------------------------------------------------------------------
+7. STARTING THE BACKEND
+--------------------------------------------------------------------------------
+
+  Prerequisites checklist:
+    [ ] ffmpeg installed and on PATH (or FFMPEG_BIN set)
+    [ ] llama-server running on port 8080  (if LLM_BACKEND=llamacpp)
+    [ ] .env configured
+    [ ] venv activated
+
+  Start command:
+    cd jia_poc\backend
+    venv\Scripts\activate
+    python main.py
+
+  On first boot, you will see the models downloading (Whisper + Kokoro).
+  Subsequent starts skip downloads and load from cache in ~5-10 seconds.
+
+  Health check:
+    curl http://localhost:8000/health
+    # Expected: {"status":"ok"}
+
+  WebSocket endpoint:
+    ws://localhost:8000/ws
+
+
+--------------------------------------------------------------------------------
+8. HOW THE PIPELINE WORKS (per conversation turn)
+--------------------------------------------------------------------------------
+
+  1. JIA connects to ws://localhost:8000/ws
+  2. JIA sends {"type":"start", "system_prompt":"...", "greeting":"..."} (optional)
+  3. Backend sends greeting as JSON text + WAV audio binary frame
+  4. Backend sends {"type":"turn_end"} to signal JIA to start listening
+
+  Per turn:
+    a. JIA records candidate speech, sends as binary WebSocket frame (webm/ogg)
+    b. Backend runs Whisper STT  → transcribed text
+    c. Backend sends {"type":"user_text", "text":"..."} to JIA
+    d. Backend streams LLM tokens, splits into sentences
+    e. Each sentence → Kokoro TTS → WAV bytes sent as binary frame
+       (prefixed by {"type":"tts_chunk_start"} text frame)
+    f. Backend sends {"type":"ai_text_final"} + {"type":"turn_end"}
+
+  Text control frames sent by backend:
+    {"type": "ai_text",       "text": "..."}   greeting / partial text
+    {"type": "tts_chunk_start","text": "..."}  precedes each audio chunk
+    {"type": "user_text",     "text": "..."}   STT result echo
+    {"type": "ai_text_final", "text": "..."}   full LLM response after turn
+    {"type": "turn_end"}                        signals JIA to resume listening
+    {"type": "error",         "message":"..."}  error notification
+
+  Text control frames accepted from JIA:
+    {"type": "start",  "system_prompt":"...", "greeting":"..."}   session init
+    {"type": "reset"}                                              restart interview
+
+
+--------------------------------------------------------------------------------
+9. TROUBLESHOOTING
+--------------------------------------------------------------------------------
+
+  STT fails with "Invalid data found":
+    → ffmpeg not found. Run: ffmpeg -version
+    → If missing, install: winget install Gyan.FFmpeg
+
+  Whisper running on CPU despite having a GPU:
+    → Install CUDA drivers: https://developer.nvidia.com/cuda-downloads
+    → Install CUDA packages: pip install nvidia-cublas-cu12 nvidia-cudnn-cu12
+    → Check: python -c "import ctranslate2; print(ctranslate2.get_cuda_device_count())"
+
+  LLM not responding (llamacpp mode):
+    → Verify llama-server is running: curl http://localhost:8080/health
+    → Check LLAMA_BASE_URL in .env matches the server address
+
+  TTS model not downloading:
+    → Check internet connectivity
+    → Manually download from:
+        https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0
+      Place kokoro-v1.0.onnx and voices-v1.0.bin in jia_poc\backend\models\
+
+  "Connection refused" on WebSocket:
+    → Backend not running or crashed. Check terminal for errors.
+    → PORT in .env must match what JIA connects to.
+
+================================================================================

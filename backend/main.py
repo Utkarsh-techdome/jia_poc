@@ -253,7 +253,18 @@ async def _replay_last_ai_turn(ws: WebSocket, session: "InterviewSession", text:
     else:
         replay_text = f"Sorry about the interruption. {text}"
 
-    await _synthesize_and_send(ws, replay_text, session.send_lock)
+    # Synthesize per sentence, exactly like _handle_audio's live turn flow —
+    # a single-shot TTS call over the whole replay text produces one WAV
+    # binary as one WebSocket frame, which can exceed the library's default
+    # 1 MiB per-frame limit for a long enough line and kill the entire
+    # resume attempt with a 1009 (message too big) close instead of just
+    # skipping this one message.
+    sentences, remainder = _split_sentences(replay_text)
+    for sentence in sentences:
+        await _synthesize_and_send(ws, sentence, session.send_lock)
+    if remainder.strip():
+        await _synthesize_and_send(ws, remainder.strip(), session.send_lock)
+
     await _safe_send_text(ws, {"type": "ai_text_final", "text": replay_text})
     await _safe_send_text(ws, {"type": "turn_end"})
 

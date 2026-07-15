@@ -19,3 +19,6 @@ kokoro-onnx>=0.4.7
 numpy>=2.0.2
 soundfile>=0.12.1
 pydub>=0.25.1
+
+# Session state persistence (reconnect/resume support)
+redis>=5.0.0

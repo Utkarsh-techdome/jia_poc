@@ -18,6 +18,7 @@ import os
 import re
 import json
 import time
+import uuid
 import asyncio
 import logging
 from contextlib import asynccontextmanager
@@ -32,6 +33,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import stt
 import llm
 import tts
+import session_store
 from prompts import build_messages
 
 logging.basicConfig(
@@ -150,11 +152,19 @@ class InterviewSession:
         self.questions: list[str] = []
         self.current_idx: int = 0
         self.send_lock: asyncio.Lock = asyncio.Lock()
+        # Set from the "start" message when the caller is the JIA backend
+        # (RTSession/POCServiceClient) — absent for the PoC's own standalone
+        # frontend, in which case session persistence is simply skipped
+        # (guarded by `if session.session_id:` at every call site below).
+        self.session_id: str | None = None
+        self.candidate_id: str | None = None
 
     def configure(self, msg: dict) -> None:
         """Parse a start message and populate session config."""
         self.system_prompt = msg.get("system_prompt") or None
         self.greeting = msg.get("greeting") or self.greeting
+        self.session_id = msg.get("session_id") or self.session_id
+        self.candidate_id = msg.get("candidate_id") or self.candidate_id
         raw = msg.get("questions") or []
         self.questions = [
             (q if isinstance(q, str) else q.get("text", "")).strip()
@@ -163,7 +173,8 @@ class InterviewSession:
         ]
         logger.info(
             f"Session configured — {len(self.questions)} questions, "
-            f"system_prompt={'yes' if self.system_prompt else 'no'}"
+            f"system_prompt={'yes' if self.system_prompt else 'no'}, "
+            f"session_id={self.session_id or 'none'}"
         )
 
     def current_question(self) -> str | None:
@@ -219,18 +230,142 @@ class InterviewSession:
         return messages
 
 
+async def _replay_last_ai_turn(ws: WebSocket, session: "InterviewSession", text: str) -> None:
+    """Resume support (Scenario 1 — last turn belongs to the AI): re-synthesize
+    and re-send an already-computed response instead of re-invoking the LLM,
+    so the replayed answer always matches what's on record. Mirrors the tail
+    of _handle_audio's normal per-turn message shape, so the frontend needs
+    no special handling to display/play it. See
+    docs/reconnect-resume-design-analysis.md."""
+    await _synthesize_and_send(ws, text, session.send_lock)
+    await _safe_send_text(ws, {"type": "ai_text_final", "text": text})
+    await _safe_send_text(ws, {"type": "turn_end"})
+
+
+async def _wait_for_in_flight_turn(session_id: str, timeout_s: float = 8.0,
+                                    poll_interval_s: float = 0.5) -> dict | None:
+    """Resume support (Scenario 2b — candidate's last answer was still being
+    processed when the disconnect happened). That processing continues
+    server-side on the old connection regardless of the dead socket (see
+    _handle_audio's _safe_send_* usage), so poll briefly for it to land
+    rather than assuming it's lost. Returns the refreshed state if the turn
+    resolved in time, else None (caller should proceed without a replay —
+    the turn is abandoned, not recoverable)."""
+    elapsed = 0.0
+    while elapsed < timeout_s:
+        state = await session_store.load_session(session_id)
+        if (state is not None and not state["turn_in_flight"]
+                and state["history"] and state["history"][-1]["role"] == "assistant"):
+            return state
+        await asyncio.sleep(poll_interval_s)
+        elapsed += poll_interval_s
+    return None
+
+
+async def _try_resume(session: "InterviewSession", ctrl: dict) -> bool:
+    """Handle a 'resume' control message. Returns True if state was restored
+    from Redis (caller should call _resume_playback, then claim_session, in
+    that order — see _run_session), False if there was nothing to resume —
+    falls back to a fresh session using the same config fields a 'start'
+    message carries (also present on 'resume', as a fallback)."""
+    session_id = ctrl.get("session_id")
+    candidate_id = ctrl.get("candidate_id")
+
+    persisted = await session_store.load_session(session_id) if session_id else None
+
+    if persisted is None:
+        logger.info(f"Resume requested for {session_id} — no persisted state, starting fresh")
+        session.configure(ctrl)
+        return False
+
+    if persisted["candidate_id"] and candidate_id and persisted["candidate_id"] != str(candidate_id):
+        # Persisted state belongs to a different candidate than the one
+        # requesting resume — never trust a client-suppliable session_id
+        # alone as authorization. Fall back to a fresh session under a
+        # freshly minted id (not the disputed one — reusing it here would
+        # let this fresh init_session() overwrite the legitimate owner's
+        # still-live state under the same key).
+        logger.warning(
+            f"Resume requested for {session_id} — candidate_id mismatch "
+            f"(persisted={persisted['candidate_id']!r}, requested={candidate_id!r}), starting fresh"
+        )
+        session.configure(ctrl)
+        session.session_id = str(uuid.uuid4())
+        return False
+
+    # Note: the single-owner claim is NOT taken here — the old connection's
+    # last turn (see _handle_audio) keeps running to completion even after
+    # its own socket has died, so it very often still holds the claim at the
+    # exact moment a fast reconnect arrives. Claiming here first would make
+    # the Scenario 2(b) in-flight-turn wait below almost never reachable in
+    # the common case it exists for. The claim is taken by the caller after
+    # _resume_playback instead, once the old connection has had time to
+    # actually finish and tear down. See _run_session.
+    session.session_id = session_id
+    session.candidate_id = persisted["candidate_id"] or (str(candidate_id) if candidate_id else None)
+    session.system_prompt = persisted["system_prompt"]
+    session.greeting = persisted["greeting"]
+    session.questions = persisted["questions"]
+    session.current_idx = persisted["current_idx"]
+    session.history = persisted["history"]
+    logger.info(
+        f"Resumed session {session_id} — "
+        f"q={session.current_idx}/{len(session.questions)}, history_len={len(session.history)}"
+    )
+    return True
+
+
+async def _resume_playback(ws: WebSocket, session: "InterviewSession") -> None:
+    """After a successful _try_resume, replay whatever the candidate missed.
+    Disambiguates Scenario 1 (last turn = AI) vs Scenario 2 (last turn =
+    candidate) purely from the restored history's last entry — see
+    docs/reconnect-resume-design-analysis.md."""
+    if not session.history:
+        return
+
+    last = session.history[-1]
+    if last["role"] == "assistant":
+        await _replay_last_ai_turn(ws, session, last["content"])
+        return
+
+    if last["role"] == "user":
+        state = await _wait_for_in_flight_turn(session.session_id)
+        if state is not None:
+            session.history = state["history"]
+            session.current_idx = state["current_idx"]
+            await _replay_last_ai_turn(ws, session, session.history[-1]["content"])
+        # else: the in-flight turn never resolved in time — abandoned, not
+        # recoverable. Proceed silently; the candidate continues from here
+        # exactly as if this were a normal pause between turns.
+
+
 @app.websocket("/ws")
 async def interview_socket(ws: WebSocket):
     await ws.accept()
     logger.info("Client connected.")
 
     session = InterviewSession()
-    pending_audio = None
+    try:
+        await _run_session(ws, session)
+    finally:
+        # Guaranteed regardless of how the session ended (clean disconnect,
+        # unhandled error, etc.) — releases the single-owner claim so a
+        # later, independent resume attempt for this session_id isn't
+        # permanently blocked by a lease from a connection that's long gone.
+        if session.session_id:
+            await session_store.release_claim(session.session_id)
 
-    # Peek at the first message. JIA sends {"type":"start"} immediately before
-    # any audio so we can pick up the system prompt, greeting, and questions.
-    # The PoC's own React frontend sends audio straight away, so we time-out
-    # after 2 s and fall back to defaults in that case.
+
+async def _run_session(ws: WebSocket, session: "InterviewSession") -> None:
+    pending_audio = None
+    resume_attempted = False
+    resumed = False
+
+    # Peek at the first message. JIA sends {"type":"start"} (or {"type":"resume"}
+    # when reattaching after a dropped connection) immediately before any audio
+    # so we can pick up the system prompt, greeting, and questions. The PoC's
+    # own React frontend sends audio straight away, so we time-out after 2 s
+    # and fall back to defaults in that case.
     try:
         first_msg = await asyncio.wait_for(ws.receive(), timeout=2.0)
         if first_msg.get("type") != "websocket.disconnect":
@@ -244,6 +379,16 @@ async def interview_socket(ws: WebSocket):
                             f"system_prompt={'yes' if session.system_prompt else 'no'}, "
                             f"greeting={session.greeting[:60]!r}"
                         )
+                        if session.session_id:
+                            # Trivial in practice (a freshly minted session_id
+                            # has no existing claim) — held mainly so a later
+                            # concurrent "resume" for this same id (a stray
+                            # duplicate tab/connection) correctly fails to
+                            # claim it instead of racing this one.
+                            await session_store.claim_session(session.session_id)
+                    elif ctrl.get("type") == "resume":
+                        resume_attempted = True
+                        resumed = await _try_resume(session, ctrl)
                 except json.JSONDecodeError:
                     pass
             elif "bytes" in first_msg and first_msg["bytes"]:
@@ -251,76 +396,121 @@ async def interview_socket(ws: WebSocket):
     except asyncio.TimeoutError:
         logger.info("No start message within 2 s — using defaults")
 
-    session.history.append({"role": "assistant", "content": session.greeting})
-    await _safe_send_text(ws, {"type": "ai_text", "text": session.greeting})
-    await _synthesize_and_send(ws, session.greeting, session.send_lock)
-    await _safe_send_text(ws, {"type": "turn_end"})
+    if resume_attempted:
+        # Explicit ack so the JIA backend can log/observe whether this was a
+        # real resume or a transparent fallback to a fresh session — see
+        # poc_client.py's translation of this message type.
+        await _safe_send_text(ws, {"type": "resume_result", "resumed": resumed})
+
+    if resumed:
+        await _resume_playback(ws, session)
+        # Claimed here, after playback, not in _try_resume — by now the old
+        # connection has had the Scenario 2(b) polling window (plus however
+        # long Scenario 1's replay took) to actually finish and release its
+        # own claim. Best-effort: if another connection somehow still holds
+        # it, don't abort a resume the candidate has already heard part of —
+        # just log for visibility and continue.
+        if session.session_id and not await session_store.claim_session(session.session_id):
+            logger.warning(
+                f"Could not claim session {session.session_id} after resume "
+                f"playback — another connection may still be active; continuing anyway"
+            )
+    else:
+        session.history.append({"role": "assistant", "content": session.greeting})
+        await _safe_send_text(ws, {"type": "ai_text", "text": session.greeting})
+        await _synthesize_and_send(ws, session.greeting, session.send_lock)
+        await _safe_send_text(ws, {"type": "turn_end"})
+
+        if session.session_id:
+            await session_store.init_session(
+                session.session_id,
+                candidate_id=session.candidate_id,
+                system_prompt=session.system_prompt,
+                greeting=session.greeting,
+                questions=session.questions,
+            )
+            await session_store.mark_greeting_sent(session.session_id, session.history)
 
     async def _handle_audio(audio_bytes: bytes):
         logger.info(f"Received {len(audio_bytes)} bytes of user audio")
 
-        t0 = time.perf_counter()
-        try:
-            user_text = await asyncio.to_thread(stt.transcribe_audio, audio_bytes)
-        except Exception as e:
-            logger.exception("STT failed")
-            await _safe_send_text(ws, {"type": "error", "message": f"STT error: {e}"})
-            return
-        stt_ms = (time.perf_counter() - t0) * 1000
-
-        if not user_text:
-            logger.info("STT returned empty — skipping turn silently")
-            return
-
-        ok = await _safe_send_text(ws, {
-            "type": "user_text",
-            "text": user_text,
-            "stt_ms": round(stt_ms),
-        })
-        if not ok:
-            logger.info("Client disconnected during STT — aborting turn")
-            return
-        session.history.append({"role": "user", "content": user_text})
-
-        t0 = time.perf_counter()
-        first_token_ms = None
-        buffer = ""
-        full_response = ""
+        if session.session_id:
+            await session_store.set_turn_in_flight(session.session_id, True)
 
         try:
-            async for token in llm.stream_completion(
-                session.build_llm_messages(user_text)
-            ):
-                if first_token_ms is None:
-                    first_token_ms = (time.perf_counter() - t0) * 1000
-                    logger.info(f"LLM TTFT: {first_token_ms:.0f}ms")
+            t0 = time.perf_counter()
+            try:
+                user_text = await asyncio.to_thread(stt.transcribe_audio, audio_bytes)
+            except Exception as e:
+                logger.exception("STT failed")
+                await _safe_send_text(ws, {"type": "error", "message": f"STT error: {e}"})
+                return
+            stt_ms = (time.perf_counter() - t0) * 1000
 
-                buffer += token
-                full_response += token
+            if not user_text:
+                logger.info("STT returned empty — skipping turn silently")
+                return
 
-                sentences, buffer = _split_sentences(buffer)
-                for sent in sentences:
-                    await _synthesize_and_send(ws, sent, session.send_lock)
+            ok = await _safe_send_text(ws, {
+                "type": "user_text",
+                "text": user_text,
+                "stt_ms": round(stt_ms),
+            })
+            if not ok:
+                logger.info("Client disconnected during STT — aborting turn")
+                return
+            session.history.append({"role": "user", "content": user_text})
 
-            if buffer.strip():
-                await _synthesize_and_send(ws, buffer.strip(), session.send_lock)
+            t0 = time.perf_counter()
+            first_token_ms = None
+            buffer = ""
+            full_response = ""
 
-        except Exception as e:
-            logger.exception("LLM failed")
-            await _safe_send_text(ws, {"type": "error", "message": f"LLM error: {e}"})
-            return
+            try:
+                async for token in llm.stream_completion(
+                    session.build_llm_messages(user_text)
+                ):
+                    if first_token_ms is None:
+                        first_token_ms = (time.perf_counter() - t0) * 1000
+                        logger.info(f"LLM TTFT: {first_token_ms:.0f}ms")
 
-        session.history.append({"role": "assistant", "content": full_response})
-        session.advance()
-        logger.info(
-            f"AI: {full_response!r}  "
-            f"[q={session.current_idx}/{len(session.questions)}]"
-        )
-        await _safe_send_text(ws, {"type": "ai_text_final", "text": full_response})
-        await _safe_send_text(ws, {"type": "turn_end"})
+                    buffer += token
+                    full_response += token
 
-        if session.is_complete():
-            await _safe_send_text(ws, {"type": "interview_complete"})
+                    sentences, buffer = _split_sentences(buffer)
+                    for sent in sentences:
+                        await _synthesize_and_send(ws, sent, session.send_lock)
+
+                if buffer.strip():
+                    await _synthesize_and_send(ws, buffer.strip(), session.send_lock)
+
+            except Exception as e:
+                logger.exception("LLM failed")
+                await _safe_send_text(ws, {"type": "error", "message": f"LLM error: {e}"})
+                return
+
+            session.history.append({"role": "assistant", "content": full_response})
+            session.advance()
+            logger.info(
+                f"AI: {full_response!r}  "
+                f"[q={session.current_idx}/{len(session.questions)}]"
+            )
+            await _safe_send_text(ws, {"type": "ai_text_final", "text": full_response})
+            await _safe_send_text(ws, {"type": "turn_end"})
+
+            if session.session_id:
+                await session_store.commit_turn(session.session_id, session.history)
+
+            if session.is_complete():
+                await _safe_send_text(ws, {"type": "interview_complete"})
+                if session.session_id:
+                    await session_store.clear_session(session.session_id)
+        finally:
+            # Always clears, regardless of which return path was taken above —
+            # a resume handshake checks this flag to decide whether a turn is
+            # still being processed server-side (see session_store.py).
+            if session.session_id:
+                await session_store.set_turn_in_flight(session.session_id, False)
 
     # Process any audio that arrived before the greeting (PoC frontend only)
     if pending_audio:
@@ -352,6 +542,15 @@ async def interview_socket(ws: WebSocket):
                     )
                     await _synthesize_and_send(ws, session.greeting, session.send_lock)
                     await _safe_send_text(ws, {"type": "turn_end"})
+                    if session.session_id:
+                        await session_store.init_session(
+                            session.session_id,
+                            candidate_id=session.candidate_id,
+                            system_prompt=session.system_prompt,
+                            greeting=session.greeting,
+                            questions=session.questions,
+                        )
+                        await session_store.mark_greeting_sent(session.session_id, session.history)
                 elif ctrl.get("type") == "start":
                     # Late-arriving start — update system prompt for next turn
                     session.system_prompt = (

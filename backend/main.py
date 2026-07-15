@@ -236,9 +236,25 @@ async def _replay_last_ai_turn(ws: WebSocket, session: "InterviewSession", text:
     so the replayed answer always matches what's on record. Mirrors the tail
     of _handle_audio's normal per-turn message shape, so the frontend needs
     no special handling to display/play it. See
-    docs/reconnect-resume-design-analysis.md."""
-    await _synthesize_and_send(ws, text, session.send_lock)
-    await _safe_send_text(ws, {"type": "ai_text_final", "text": text})
+    docs/reconnect-resume-design-analysis.md.
+
+    The stored text's opening filler ("Understood.", "Got it.", ...) was
+    picked by the LLM with no awareness this would be replayed after a
+    disconnect — repeating it verbatim reads as a non-sequitur. When this
+    turn asked a real question (not the greeting), current_idx has already
+    advanced past it (see _handle_audio), so the verbatim question is
+    recoverable from session.questions and we rebuild the line around a
+    resume-appropriate opener instead of the original filler. The greeting
+    has no such filler baked in, so it's just prefixed as-is.
+    """
+    if session.questions and session.current_idx > 0 and text != session.greeting:
+        q = session.questions[session.current_idx - 1]
+        replay_text = f"Sorry about the interruption. {q}"
+    else:
+        replay_text = f"Sorry about the interruption. {text}"
+
+    await _synthesize_and_send(ws, replay_text, session.send_lock)
+    await _safe_send_text(ws, {"type": "ai_text_final", "text": replay_text})
     await _safe_send_text(ws, {"type": "turn_end"})
 
 

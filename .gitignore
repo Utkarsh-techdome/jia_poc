@@ -8,8 +8,13 @@ __pycache__/
 venv/
 env/
 ENV/
-.env
 *.egg-info/
+
+# Env / secrets (NEVER commit — contains API keys)
+.env
+.env.*
+!.env.example
+!.env.local.example
 
 # Node
 node_modules/
@@ -17,6 +22,13 @@ dist/
 .DS_Store
 *.log
 npm-debug.log*
+
+# Next.js
+frontend-next/.next/
+frontend-next/out/
+frontend-next/build/
+next-env.d.ts
+*.tsbuildinfo
 
 # Editor
 .vscode/
@@ -27,3 +39,6 @@ npm-debug.log*
 # Model downloads (regenerated on first run)
 backend/models/
 .cache/
+
+# Interview transcripts (generated at runtime — private candidate data)
+backend/transcripts/

@@ -1,24 +1,14 @@
-# ── Web framework (token server) ──
+# Web framework
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
 python-dotenv>=1.0.0
 pydantic>=2.0.0
 
-# ── LiveKit Agents + plugins ──
-livekit-agents[openai,silero,sarvam,turn-detector]~=1.6
-livekit-plugins-noise-cancellation>=0.2.0
-livekit-api>=1.0.0
-
-# ── HTTP client ──
+# HTTP client (OpenRouter)
 httpx>=0.27.0
 
-# ── Session state persistence ──
-redis>=5.0.0
-
-# ── Legacy POC deps (old main.py; not used by the LiveKit agent) ──
-# openai>=1.30.0
-# faster-whisper>=1.0.3
-# kokoro-onnx>=0.4.7
-# numpy>=2.0.2
-# soundfile>=0.12.1
-# pydub>=0.25.1
+# Observability / logging / cost tracking for the LLM agent loop.
+# Installed locally as editable during dev:
+#   pip install -e C:/Users/MohdArbaazSiddiqui/Desktop/agentArgus
+# (pulls opentelemetry-api/sdk, jinja2, methodoverload)
+agentargus>=0.1.0

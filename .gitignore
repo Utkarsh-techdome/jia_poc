@@ -1,44 +1,35 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-.venv/
-venv/
-env/
-ENV/
-*.egg-info/
-
-# Env / secrets (NEVER commit — contains API keys)
+# ── Secrets / env (NEVER commit) ──
 .env
 .env.*
 !.env.example
 !.env.local.example
 
-# Node
+# ── Python ──
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# ── Node / Next.js ──
 node_modules/
+.next/
 dist/
-.DS_Store
+out/
+build/
+*.vsix
 *.log
 npm-debug.log*
 
-# Next.js
-frontend-next/.next/
-frontend-next/out/
-frontend-next/build/
-next-env.d.ts
-*.tsbuildinfo
+# ── Runtime output (regenerated; never commit) ──
+backend/logs/
+backend/results/
+ide/ide-data/
+ide/JIA/            # candidate workspace — cleared fresh each session
 
-# Editor
+# ── Editor / OS ──
 .vscode/
 .idea/
+.DS_Store
 *.swp
 *.swo
-
-# Model downloads (regenerated on first run)
-backend/models/
-.cache/
-
-# Interview transcripts (generated at runtime — private candidate data)
-backend/transcripts/

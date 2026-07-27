@@ -1,0 +1,31 @@
+{
+  "name": "jia-preview",
+  "displayName": "JIA Preview",
+  "description": "Preview your running app inside the IDE — no external browser tab.",
+  "version": "0.1.0",
+  "publisher": "jia",
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Other"],
+  "activationEvents": [],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "jia.preview",
+        "title": "JIA Preview: Open App",
+        "category": "JIA",
+        "icon": "$(preview)"
+      },
+      {
+        "command": "jia.previewPort",
+        "title": "JIA Preview: Open App on a specific port…",
+        "category": "JIA"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        { "command": "jia.preview", "group": "navigation", "when": "true" }
+      ]
+    }
+  }
+}

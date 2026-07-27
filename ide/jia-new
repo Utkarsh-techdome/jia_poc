@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# jia-new <vite-react|flask> — scaffold a ready-to-run project into the current
+# directory by copying a pre-built template (node_modules included for React).
+# No install needed; `pnpm dev` / `python app.py` runs immediately.
+KIND="${1:-vite-react}"
+SRC="/opt/templates/$KIND"
+
+if [ ! -d "$SRC" ]; then
+  echo "Unknown template '$KIND'. Available: $(ls /opt/templates | tr '\n' ' ')"
+  exit 1
+fi
+
+# Copy template contents (including node_modules) into the current dir.
+# Use plain -r (NOT -a): on a Windows bind mount, preserving timestamps fails
+# with "Operation not permitted" and would abort the copy — the files copy
+# fine, we just don't need their mtimes. cp -rT merges into the current dir.
+cp -rT "$SRC" . 2>/dev/null || cp -r "$SRC/." . 2>/dev/null || true
+echo "Scaffolded '$KIND' into $(pwd)."
+case "$KIND" in
+  vite-react) echo "Run:  pnpm dev    then JIA Preview (port 5173)" ;;
+  flask)      echo "Run:  python app.py    then JIA Preview (port 8055)" ;;
+esac

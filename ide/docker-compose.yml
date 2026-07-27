@@ -1,0 +1,62 @@
+# code-server: VS Code in the browser, one service per candidate.
+#
+# Milestone 1: get the real IDE running. Log in with the password below,
+# open the mounted /workspace folder, and confirm the editor + terminal work.
+#
+#   docker compose up -d      # start
+#   open http://localhost:8443
+#   password: see PASSWORD below (or set your own in .env)
+#   docker compose down       # stop
+#
+# Later milestones mount our custom chat extension into this same image.
+services:
+  code-server:
+    # Custom image with dark theme + no-welcome + JIA baked in (see Dockerfile).
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: jia-ide:latest
+    container_name: coding-ide
+    ports:
+      - "8443:8080"          # host 8443 -> code-server 8080
+      # Preview ports for running candidate apps (open http://localhost:<port>):
+      #   5173 = Vite/React dev server, 3001 = Next/node, 8000-range for Python.
+      - "5173:5173"
+      - "3001:3001"
+      - "8055:8055"          # generic `serve`/`http-server` preview
+    environment:
+      # Password to log into the IDE UI. Override via ide/.env (PASSWORD=...).
+      - PASSWORD=${PASSWORD:-interview123}
+      - DEFAULT_WORKSPACE=/home/coder/JIA
+      # Poll the filesystem for changes — inotify events don't reliably cross
+      # the Windows->container volume boundary, so new files (e.g. style.css)
+      # otherwise don't appear in the explorer until a manual refresh.
+      # Make dev servers bind to 0.0.0.0 by DEFAULT (Vite, CRA, many others read
+      # HOST/PORT env), so a plain `pnpm dev` / `vite` is reachable from the host
+      # preview port even if the generated package.json omits --host.
+      - HOST=0.0.0.0
+      - VITE_HOST=0.0.0.0
+    # Open the JIA folder EXPLICITLY as the workbench root. This overrides the
+    # persisted "last folder" and DEFAULT_WORKSPACE, so the explorer is rooted
+    # at JIA and the home-dir dotfiles (.bashrc, .profile, .local) can never
+    # appear — they live outside the opened folder.
+    # chown the node_modules named volume (mounts root-owned) to coder, THEN
+    # start code-server. `coder` has passwordless sudo in this image.
+    entrypoint:
+      - "bash"
+      - "-c"
+      - "sudo chown coder:coder /home/coder/JIA/node_modules 2>/dev/null || true; exec /usr/bin/entrypoint.sh --bind-addr 0.0.0.0:8080 --auth password --app-name JIA /home/coder/JIA"
+    command: []
+    volumes:
+      # The candidate's SOURCE files (persist + visible on host).
+      - ./JIA:/home/coder/JIA
+      # node_modules lives on a Docker NAMED VOLUME (real Linux fs), NOT the
+      # Windows bind mount. pnpm's hard-links + atomic renames fail on Windows
+      # bind mounts (ERR_PNPM_EACCES / no store reuse); a named volume fixes
+      # both — installs are fast and hard-link from the warmed store.
+      - jia_node_modules:/home/coder/JIA/node_modules
+      - ./product/settings.json:/home/coder/.local/share/code-server/User/settings.json
+    restart: unless-stopped
+
+volumes:
+  jia_node_modules:

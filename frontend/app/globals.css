@@ -27,6 +27,23 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 .btn-end { background: #ef4444; color: #fff; border: none; border-radius: 8px;
   padding: 8px 16px; font-weight: 700; cursor: pointer; transition: background 0.15s; }
 .btn-end:hover { background: #dc2626; }
+.btn-preview { background: #2563eb; color: #fff; border: none; border-radius: 8px;
+  padding: 8px 16px; font-weight: 700; cursor: pointer; transition: background 0.15s; }
+.btn-preview:hover { background: #1d4ed8; }
+
+/* In-tab app preview overlay — covers the interview area, never a new browser tab. */
+.preview-overlay { position: fixed; inset: 52px 0 0 0; z-index: 50;
+  display: flex; flex-direction: column; background: #fff; }
+.preview-bar { flex: 0 0 44px; display: flex; align-items: center; gap: 14px;
+  padding: 0 14px; background: #0f1626; color: #9fb0cc; font-size: 0.85rem; }
+.preview-title { font-weight: 700; color: #fff; }
+.preview-hint { color: #9fb0cc; }
+.preview-hint code { background: #1e2a44; padding: 1px 6px; border-radius: 4px; color: #cfe0ff; }
+.preview-actions { margin-left: auto; display: flex; gap: 8px; }
+.btn-ghost { background: #1e2a44; color: #e6edf7; border: 1px solid #33405e;
+  border-radius: 7px; padding: 6px 12px; font-weight: 600; cursor: pointer; }
+.btn-ghost:hover { background: #2a3a5c; }
+.preview-frame { flex: 1 1 0; width: 100%; border: 0; background: #fff; }
 
 /* Split: flex so a draggable divider can resize the two panes. Fills area under topbar. */
 .split { display: flex; flex: 1 1 0; width: 100vw; overflow: hidden; min-height: 0; }

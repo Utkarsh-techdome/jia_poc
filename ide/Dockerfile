@@ -23,13 +23,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && printf '[global]\nbreak-system-packages = true\n' > /etc/pip.conf
 
 # ── Fast package managers + static preview servers ───────────────────────────
-# pnpm hard-links from its store → far faster than npm for ANY package. We keep
-# pnpm's DEFAULT store location; the store persists inside the image so warmed
-# packages are available. prefer-offline: use the store first and skip slow
-# network metadata checks — turns a ~60s install into ~6s when cached.
+# pnpm hard-links from its store → far faster than npm. Hard-links only work
+# WITHIN one filesystem, so we keep BOTH the store and node_modules on the
+# image's overlay fs (node_modules is NOT a named volume — see docker-compose):
+# the warmed store and a project's node_modules share one fs, so installs
+# hard-link in a few seconds. prefer-offline: use the store first, skip slow
+# network metadata checks.
 RUN npm install -g pnpm serve http-server \
     && npm config set prefer-offline true --global \
-    && printf 'prefer-offline=true\n' > /home/coder/.npmrc \
+    && printf 'prefer-offline=true\nstore-dir=node_modules/.pnpm-store\n' > /home/coder/.npmrc \
     && chown coder:coder /home/coder/.npmrc
 
 COPY product/settings.json /home/coder/.local/share/code-server/User/settings.json
@@ -38,40 +40,63 @@ COPY product/settings.json /home/coder/.local/share/code-server/User/settings.js
 COPY branding/ /home/coder/.jia-branding/
 COPY extensions/jia-preview/ /home/coder/.jia-ext/jia-preview/
 
-RUN mkdir -p /home/coder/JIA /home/coder/.cache \
+RUN mkdir -p /home/coder/JIA /home/coder/.cache /opt/pnpm-store-warm /home/coder/.jia-nm \
     && chown -R coder:coder /home/coder/.local /home/coder/JIA /home/coder/.cache \
-        /home/coder/.jia-branding /home/coder/.jia-ext
+        /home/coder/.jia-branding /home/coder/.jia-ext /opt/pnpm-store-warm /home/coder/.jia-nm
 
-# ── Ready-to-run templates (node_modules PRE-INSTALLED) ──────────────────────
-# The real cost is the npm-registry resolve over a slow network. We eliminate it
-# entirely: bake COMPLETE projects with node_modules already present, so
-# scaffolding a project = a fast local copy, and `pnpm dev` runs immediately —
-# ZERO install, network-independent. Templates live in /opt/templates.
-COPY templates/ /opt/templates/
-RUN chown -R coder:coder /opt/templates
+# NOTE: we deliberately do NOT bake per-project template node_modules trees.
+# That bloats the image and pre-decides libraries. Instead we WARM the global
+# pnpm store (below, as the coder user) so `jia-new` can lay down plumbing and
+# run `pnpm install` in ~1s, hard-linked from the store — tiny real disk, and
+# any extra library is a fast `pnpm add`. This keeps it a real, blank IDE.
 
 USER coder
 
-# ── Preinstalled VS Code extensions (from Open VSX, code-server's default) ───
-# React Canvas: live React component preview. Live Server: static preview.
-# JIA Preview: our in-editor app webview (see extensions/jia-preview).
-RUN code-server --install-extension debabrata100.reactcanvas \
-    ; code-server --install-extension ms-vscode.live-server \
-    ; cp -r /home/coder/.jia-ext/jia-preview \
+# ── The ONLY preview extension: JIA Preview ──────────────────────────────────
+# We deliberately do NOT install ReactCanvas or Live Server. Those render/serve
+# a raw .jsx/.html file OUTSIDE Vite (ReactCanvas transpiles a single file with
+# Babel; Live Server serves static files), so bare npm imports like
+# `import 'lucide-react'` and even `import './App.css'` FAIL with
+# "Failed to resolve module specifier". The correct way to view a React app is
+# the running Vite dev server (which resolves modules), shown INSIDE the IDE by
+# JIA Preview (a webview iframe to http://localhost:5173). One preview path only.
+RUN mkdir -p /home/coder/.local/share/code-server/extensions \
+    && cp -r /home/coder/.jia-ext/jia-preview \
         /home/coder/.local/share/code-server/extensions/jia-preview \
-    ; echo "extensions: $(ls /home/coder/.local/share/code-server/extensions 2>/dev/null | tr '\n' ' ')"
+    && echo "extensions: $(ls /home/coder/.local/share/code-server/extensions 2>/dev/null | tr '\n' ' ')"
 
-# Install node_modules INTO the React template so it runs with zero install.
-RUN cd /opt/templates/vite-react && pnpm install 2>&1 | tail -1 \
-    && echo "vite-react ready: $(du -sh node_modules | cut -f1)"
+# Warm the pnpm store with the React/Vite toolchain via one throwaway install
+# (the STORE keeps the packages after the project is deleted), then copy the
+# warmed store to a fixed BACKUP path (/opt/pnpm-store-warm) that survives into
+# the image. Why the backup: at runtime node_modules is a Docker volume (ext4)
+# on a DIFFERENT filesystem than the image overlay, and pnpm can only hard-link
+# WITHIN one fs. So the entrypoint copies this backup ONTO the volume's own fs
+# once; thereafter `pnpm install`/`pnpm add` hard-link from it in ~2s.
+# NOTE: no inline (#) comment lines inside this RUN — Docker's \-continuation
+# parser can break the && chain around them. `pnpm store path` is the versioned
+# dir (.../.pnpm-store/v10); its PARENT is the store-dir, which we back up so the
+# v10/ level is preserved for the entrypoint to seed onto the volume.
+RUN set -eux \
+    && mkdir -p /tmp/warm && cd /tmp/warm \
+    && printf '{"name":"warm","private":true,"dependencies":{"react":"18.2.0","react-dom":"18.2.0","express":"4.19.2","cors":"2.8.5"},"devDependencies":{"vite":"5.0.0","@vitejs/plugin-react":"4.0.0"}}' > package.json \
+    && pnpm install --prefer-offline \
+    && STORE_DIR="$(dirname "$(pnpm store path)")" \
+    && mkdir -p /opt/pnpm-store-warm \
+    && cp -a "$STORE_DIR"/. /opt/pnpm-store-warm/ \
+    && cd / && rm -rf /tmp/warm \
+    && ls /opt/pnpm-store-warm \
+    && du -sh /opt/pnpm-store-warm
 
 # Warm the pip cache so `pip install -r requirements.txt` is instant (Flask).
+# flask-cors is included because full-stack apps (React:5173 → Flask:8055) are
+# cross-origin; the candidate's AI adds it to requirements.txt when needed.
 RUN python -m pip install --user --no-warn-script-location --break-system-packages \
-        flask requests ; true
+        flask flask-cors requests ; true
 
 USER root
-# `jia-new <vite-react|flask>` — scaffold a ready project
-# into the current dir by copying a template (node_modules and all). Instant.
+# `jia-new <vite-react|flask>` — lay down minimal build plumbing (NOT a copied
+# node_modules tree) and install base deps from the warm store. The AI writes the
+# actual app and `pnpm add`/`pip install`s whatever libraries it needs.
 COPY jia-new /usr/local/bin/jia-new
 RUN chmod +x /usr/local/bin/jia-new
 

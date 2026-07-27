@@ -31,17 +31,39 @@ CONTAINER_WORKSPACE = "/home/coder/JIA"
 # need clearing anyway (dependency caches, harmless to keep). Skip them.
 _SKIP_CLEAR = {"node_modules", ".pnpm-store", ".venv", "__pycache__"}
 
+# The frontend/ and backend/ folders are Docker VOLUME MOUNT POINTS (their
+# node_modules are mounted volumes). Deleting these folders BREAKS the mount, so
+# we clear their CONTENTS in place instead of removing the folders themselves.
+_STACK_DIRS = {"frontend", "backend"}
+
+
+def _clear_dir_contents(d: Path) -> None:
+    """Delete everything inside d except volume-backed dep dirs; keep d itself."""
+    for entry in d.iterdir():
+        if entry.name in _SKIP_CLEAR:
+            continue
+        try:
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+        except Exception as e:
+            logger.warning(f"clear_workspace: skipped {entry} ({e})")
+
 
 def clear_workspace() -> None:
-    """Empty the JIA workspace so a new session starts fresh — EXCEPT
-    Docker-volume-backed dependency dirs (node_modules etc.), which the host
-    can't delete and don't need clearing. The folder itself is kept."""
+    """Empty the JIA workspace so a new session starts fresh — but PRESERVE the
+    frontend/ and backend/ mount-point folders (and all node_modules), which are
+    Docker volumes the host must not delete. Their source files are cleared
+    in place; everything else at the root is removed."""
     WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
     for entry in WORKSPACE_DIR.iterdir():
         if entry.name in _SKIP_CLEAR:
             continue
         try:
-            if entry.is_dir():
+            if entry.name in _STACK_DIRS and entry.is_dir():
+                _clear_dir_contents(entry)   # keep the mount point, clear inside
+            elif entry.is_dir():
                 shutil.rmtree(entry)
             else:
                 entry.unlink()
@@ -51,21 +73,62 @@ def clear_workspace() -> None:
     logger.info("workspace cleared")
 
 
+def _clean_rel_path(rel_path: str) -> str:
+    """Sanitize a model-supplied path. The LLM sometimes leaks stray quotes,
+    whitespace, or newlines around the path (a mangled tool call), which would
+    otherwise create garbage files like `package.json'` or `package.jsons`.
+    Strip surrounding quotes/space/newlines and any control tokens."""
+    p = (rel_path or "").strip()
+    # strip matching surrounding quotes and stray leading/trailing quote chars
+    p = p.strip("'\"` \t\r\n")
+    # collapse accidental leading "./"
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
 def _safe_path(rel_path: str) -> Path:
     """Resolve a workspace-relative path, refusing anything that escapes root."""
-    target = (WORKSPACE_DIR / rel_path).resolve()
+    clean = _clean_rel_path(rel_path)
+    if not clean:
+        raise ValueError(f"Empty/invalid path: {rel_path!r}")
+    target = (WORKSPACE_DIR / clean).resolve()
     if not str(target).startswith(str(WORKSPACE_DIR)):
         raise ValueError(f"Path escapes workspace: {rel_path!r}")
     return target
 
 
+def plumbing_is_valid(rel_path: str) -> bool:
+    """Is an EXISTING frontend plumbing file valid enough to protect?
+
+    Protection should guard a WORKING scaffold, never trap the candidate when the
+    scaffold is missing/broken. So: package.json is 'valid' only if it exists and
+    defines a `dev` script; other plumbing (vite.config.js, main.jsx, index.html)
+    is 'valid' if it exists and is non-empty. If not valid, the caller should
+    ALLOW the write so the file can be repaired."""
+    try:
+        target = _safe_path(rel_path)
+    except Exception:
+        return False
+    if not target.is_file():
+        return False
+    try:
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return False
+    if target.name == "package.json":
+        return '"dev"' in text  # must have a runnable dev script
+    return bool(text.strip())
+
+
 def write_file(rel_path: str, content: str) -> dict:
     """Write a file into the workspace. Returns a result summary."""
+    clean = _clean_rel_path(rel_path)
     target = _safe_path(rel_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
-    logger.info(f"wrote {rel_path} ({len(content)} bytes)")
-    return {"path": rel_path, "bytes": len(content), "ok": True}
+    logger.info(f"wrote {clean} ({len(content)} bytes)")
+    return {"path": clean, "bytes": len(content), "ok": True}
 
 
 # Dirs/files never shown when listing or bundling source (deps, lockfiles, etc.)
@@ -119,34 +182,43 @@ def snapshot_source(max_files: int = 12, max_bytes_each: int = 6000) -> str:
 
 
 async def ensure_scaffold(kind: str) -> dict:
-    """Scaffold a ready-to-run template (node_modules included) into the
-    workspace IF it isn't already set up, so React/Python apps run with no
-    install. Idempotent: skips if the marker files already exist.
-    kind: 'vite-react' | 'flask'."""
-    # "Ready" means the REAL manifest is present (not just node_modules, which
-    # can be stale from a different scaffold). For vite-react we need BOTH
-    # package.json AND populated node_modules — otherwise scaffold fresh.
-    if kind == "vite-react":
-        check = ("test -f package.json && test -f vite.config.js "
-                 "&& test -d node_modules && [ \"$(ls node_modules | wc -l)\" -gt 0 ]")
+    """Prepare the MINIMUM build plumbing for a stack, ADDITIVELY, so the app is
+    runnable — WITHOUT copying a per-project node_modules tree.
+
+    This is a real, blank IDE: we never pre-bake app code or app libraries. The
+    AI authors the app and `pnpm add` / `pip install`s whatever it needs. We only
+    lay down the un-authorable Vite plumbing and pull base deps from the warm
+    global pnpm store (≈1s, hard-linked). See ide/jia-new.
+
+    CRITICAL: NEVER wipes the workspace. The frontend and backend live in
+    DISJOINT subfolders (frontend/ and backend/), so preparing one never touches
+    the other or the candidate's own edits. Idempotent — no-op when already
+    prepared. Kinds:
+      frontend        → frontend/ runnable when frontend/package.json +
+                        frontend/node_modules exist (jia-new runs pnpm install).
+      backend-flask   → backend/requirements.txt exists (AI writes app.py).
+      backend-express → backend/package.json exists (AI writes server.js)."""
+    if kind == "frontend":
+        check = ("test -f frontend/package.json && test -f frontend/vite.config.js "
+                 "&& test -d frontend/node_modules "
+                 "&& [ \"$(ls frontend/node_modules | wc -l)\" -gt 0 ]")
+    elif kind == "backend-flask":
+        check = "test -f backend/requirements.txt"
+    elif kind == "backend-express":
+        check = "test -f backend/package.json"
     else:
-        marker = {"flask": "requirements.txt"}.get(kind, "")
-        check = f"test -f {marker}" if marker else "false"
+        return {"scaffolded": False, "reason": f"unknown kind {kind!r}"}
+
     probe = await run_command(check, timeout_s=15)
     if probe.get("exit_code") == 0:
         return {"scaffolded": False, "reason": "already present"}
 
-    # Not ready → wipe any stale/mixed leftovers INSIDE the container first
-    # (a prior scaffold of a different kind may have left files + node_modules),
-    # then lay down the clean template.
-    await run_command(
-        "find . -mindepth 1 -maxdepth 1 ! -name node_modules ! -name .pnpm-store "
-        "-exec rm -rf {} + ; find node_modules -mindepth 1 -delete 2>/dev/null; true",
-        timeout_s=30,
-    )
-    result = await run_command(f"jia-new {kind}", timeout_s=60)
+    # Additive — jia-new only creates absent plumbing files and installs base
+    # deps from the warm store. Nothing removed; the other stack (if present)
+    # stays. React install ≈1s; flask is instant (just ensures requirements.txt).
+    result = await run_command(f"jia-new {kind}", timeout_s=120)
     ok = result.get("exit_code") == 0
-    logger.info(f"ensure_scaffold({kind}) -> ok={ok} stderr={result.get('stderr','')[:120]}")
+    logger.info(f"ensure_scaffold({kind}) -> ok={ok} stderr={result.get('stderr','')[:160]}")
     return {"scaffolded": ok, "detail": result}
 
 

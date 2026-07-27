@@ -1,22 +1,139 @@
 #!/usr/bin/env bash
-# jia-new <vite-react|flask> — scaffold a ready-to-run project into the current
-# directory by copying a pre-built template (node_modules included for React).
-# No install needed; `pnpm dev` / `python app.py` runs immediately.
-KIND="${1:-vite-react}"
-SRC="/opt/templates/$KIND"
+# jia-new <frontend|backend-flask|backend-express> — prepare the MINIMUM plumbing
+# for a stack in a FIXED subfolder of the workspace, then make deps available
+# from the warm caches.
+#
+# Layout (consistent for every app, single- or full-stack):
+#   ~/JIA/frontend/   React (Vite)   → port 5173
+#   ~/JIA/backend/    Flask OR Express → port 50000
+#
+# Philosophy: this is a REAL IDE, not a template vending machine. We do NOT copy
+# a pre-built node_modules tree per project. We lay down only the un-authorable
+# build plumbing; the AI writes the actual app and the candidate installs any
+# library it needs (`pnpm add` / `pip install`) from the IDE terminal.
+#
+#   frontend        → frontend/{index.html,vite.config.js,package.json,src/main.jsx}
+#                     then `pnpm install` (≈1s, hard-linked from warm store)
+#   backend-flask   → backend/requirements.txt (AI writes app.py; port 50000)
+#   backend-express → backend/package.json (AI writes server.js; port 50000)
+set -e
+KIND="${1:-frontend}"
+# node_modules for frontend/ and backend/ are Docker ext4 volumes (mounted by
+# docker-compose) so pnpm hard-links work off the Windows 9p bind mount. Each has
+# a seeded .pnpm-store; pnpm's store-dir is set to node_modules/.pnpm-store in
+# the image .npmrc, so installs hard-link fast.
 
-if [ ! -d "$SRC" ]; then
-  echo "Unknown template '$KIND'. Available: $(ls /opt/templates | tr '\n' ' ')"
-  exit 1
-fi
-
-# Copy template contents (including node_modules) into the current dir.
-# Use plain -r (NOT -a): on a Windows bind mount, preserving timestamps fails
-# with "Operation not permitted" and would abort the copy — the files copy
-# fine, we just don't need their mtimes. cp -rT merges into the current dir.
-cp -rT "$SRC" . 2>/dev/null || cp -r "$SRC/." . 2>/dev/null || true
-echo "Scaffolded '$KIND' into $(pwd)."
 case "$KIND" in
-  vite-react) echo "Run:  pnpm dev    then JIA Preview (port 5173)" ;;
-  flask)      echo "Run:  python app.py    then JIA Preview (port 8055)" ;;
+  frontend)
+    mkdir -p frontend/src
+    cd frontend
+    # package.json — Vite toolchain + React only. NO app libraries; the candidate
+    # adds those with `pnpm add`. Kept only if absent (never clobber existing).
+    if [ ! -f package.json ]; then
+      cat > package.json <<'EOF'
+{
+  "name": "frontend",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 5173",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 5173"
+  },
+  "dependencies": {
+    "react": "18.2.0",
+    "react-dom": "18.2.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "4.0.0",
+    "vite": "5.0.0"
+  }
+}
+EOF
+    fi
+    if [ ! -f vite.config.js ]; then
+      cat > vite.config.js <<'EOF'
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+// Bind 0.0.0.0:5173 so the app is reachable from the host preview port.
+// strictPort: fail loudly if 5173 is taken instead of silently using 5174
+// (which would leave the Preview button — fixed to 5173 — blank).
+export default defineConfig({
+  plugins: [react()],
+  server: { host: "0.0.0.0", port: 5173, strictPort: true },
+});
+EOF
+    fi
+    if [ ! -f index.html ]; then
+      cat > index.html <<'EOF'
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>App</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+EOF
+    fi
+    if [ ! -f src/main.jsx ]; then
+      cat > src/main.jsx <<'EOF'
+import React from "react";
+import ReactDOM from "react-dom/client";
+import App from "./App.jsx";
+
+ReactDOM.createRoot(document.getElementById("root")).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>,
+);
+EOF
+    fi
+    # Install base deps from the warm store — hard-linked, ≈1s, tiny real disk.
+    pnpm install --prefer-offline 2>&1 | tail -1 || true
+    echo "Scaffolded React frontend in ~/JIA/frontend. Run: cd ~/JIA/frontend && pnpm dev (5173)"
+    ;;
+
+  backend-flask)
+    mkdir -p backend
+    cd backend
+    # No opinionated stub — the AI authors app.py itself. We only guarantee a
+    # requirements.txt exists so `pip install -r requirements.txt` has a target.
+    # Backend port is 50000 (shared by Flask and Express).
+    [ -f requirements.txt ] || printf "flask\n" > requirements.txt
+    echo "Prepared Flask backend in ~/JIA/backend. The AI writes app.py + requirements.txt (port 50000)."
+    echo "Run:  cd ~/JIA/backend && pip install -r requirements.txt && python app.py"
+    ;;
+
+  backend-express)
+    mkdir -p backend
+    cd backend
+    # Node/Express backend. The AI authors server.js + package.json deps; we only
+    # ensure a package.json exists (with a start script). express/cors are
+    # pre-warmed → `pnpm add express cors` is instant. Backend port is 50000.
+    if [ ! -f package.json ]; then
+      cat > package.json <<'EOF'
+{
+  "name": "backend",
+  "private": true,
+  "version": "0.0.0",
+  "type": "commonjs",
+  "scripts": { "start": "node server.js" }
+}
+EOF
+    fi
+    echo "Prepared Express backend in ~/JIA/backend. The AI writes server.js + package.json deps (port 50000)."
+    echo "Run:  cd ~/JIA/backend && pnpm add express cors && node server.js"
+    ;;
+
+  *)
+    echo "Unknown stack '$KIND'. Available: frontend backend-flask backend-express"
+    exit 1
+    ;;
 esac

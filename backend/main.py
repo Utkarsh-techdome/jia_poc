@@ -141,15 +141,61 @@ async def ready():
     return {"ready": is_ready, "probe_ms": probe_ms}
 
 
+@app.get("/preview-status")
+async def preview_status():
+    """Is the candidate's frontend dev server (Vite, 5173) actually running?
+    The wrapper polls this to decide whether to SHOW the Preview button. We probe
+    from INSIDE the container (curl localhost:5173) because a browser-side probe
+    from the :9090 origin is unreliable cross-origin. Returns {up: bool}."""
+    probe = await workspace_ops.run_command(
+        "curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://localhost:5173/ || true",
+        timeout_s=6,
+    )
+    code = (probe.get("stdout") or "").strip()
+    up = code.startswith("2") or code.startswith("3") or code == "404"
+    return {"up": up, "http": code}
+
+
 class StartRequest(BaseModel):
     session: str
     name: str | None = None
 
 
 @app.post("/start")
-def start(req: StartRequest):
-    """Register a candidate's name for a session (called from the lobby)."""
-    _SESSION_META[req.session] = {"candidate_name": req.name or "Candidate"}
+async def start(req: StartRequest):
+    """Register a candidate's name for a session (called from the lobby).
+
+    Starts the session with a CLEAN slate: fresh workspace + fresh per-session
+    state (scaffold tracking, AI-write history, conversation). Without this, a
+    second candidate on the same running backend would inherit the previous
+    candidate's files and scaffold flags.
+
+    CRITICAL: we PRE-SCAFFOLD the React frontend here (deterministically), so
+    frontend/package.json + vite.config.js + index.html + src/main.jsx always
+    exist and `pnpm dev` works BEFORE the AI writes a single line. Relying on the
+    AI to trigger scaffolding by writing a .jsx was fragile — different models
+    wrote files in ways that skipped it, leaving no package.json and trapping the
+    candidate in `ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND` / `Command "dev" not found`.
+    (The backend stack is still scaffolded on demand, since its language depends
+    on the candidate's request.)"""
+    workspace_ops.clear_workspace()
+    _SESSIONS.pop(req.session, None)
+    _AI_WRITES.pop(req.session, None)
+    meta = {
+        "candidate_name": req.name or "Candidate",
+        "scaffolded_kinds": set(),
+        "primary_scaffold_kind": None,
+    }
+    _SESSION_META[req.session] = meta
+    try:
+        sc = await workspace_ops.ensure_scaffold("frontend")
+        meta["scaffolded_kinds"].add("frontend")
+        meta["primary_scaffold_kind"] = "frontend"
+        logger.info("pre-scaffolded frontend for %s: %s", req.session, sc.get("scaffolded"))
+    except Exception:
+        # Never let a scaffold hiccup fail the whole interview start; the
+        # reactive path will retry when the AI first writes a frontend file.
+        logger.exception("pre-scaffold frontend failed for %s", req.session)
     logger.info("INTERVIEW START — candidate=%r session=%s",
                 req.name or "Candidate", req.session)
     return {"ok": True}
@@ -267,8 +313,14 @@ async def _run_turn(session: str, message: str):
             })
 
         nudged = False
-        scaffolded = False
-        scaffold_kind = None
+        # Which stacks have already been scaffolded THIS SESSION (persists across
+        # turns). A full-stack app scaffolds vite-react on one turn and flask on
+        # another — each additive, neither wiping the other. Using session state
+        # (not a per-turn local) is what stops the old "every turn re-scaffolds
+        # and deletes the other stack's files" bug.
+        meta = _SESSION_META.setdefault(session, {})
+        done_kinds: set[str] = meta.setdefault("scaffolded_kinds", set())
+        scaffold_kind = meta.get("primary_scaffold_kind")
         for _round in range(MAX_TOOL_ROUNDS):
             try:
                 with OBSERVABILITY.trace_span("llm_call", round=_round):
@@ -357,27 +409,44 @@ async def _run_turn(session: str, message: str):
                                   "cut off). Please try again, or ask for a smaller change.")
                 break  # no tools -> the turn is done
 
-            # Auto-scaffold: detect the stack from the files JIA is about to
-            # write, and lay down the ready-to-run template (node_modules
-            # included) FIRST — so the app runs with no install and the dev
-            # server is pre-configured to bind 0.0.0.0. Idempotent per session.
-            if not scaffolded:
-                paths = [
-                    (c["args"].get("path") or "").lower()
-                    for c in calls if c["name"] == "write_file"
-                ]
-                kind = None
-                if any(p.endswith((".jsx", ".tsx")) for p in paths) or \
-                        any("vite" in p for p in paths):
-                    kind = "vite-react"
-                elif any("requirements.txt" in p or p.endswith(".py") for p in paths):
-                    kind = "flask"
-                if kind:
-                    yield {"type": "status", "text": f"Setting up {kind} project…"}
+            # Auto-scaffold: detect which subfolder stack(s) the files JIA is
+            # about to write belong to, and lay down the minimal plumbing FIRST
+            # (frontend/ for React, backend/ for Flask or Express) so the app
+            # runs. Layout is fixed: frontend/ (React, 5173) + backend/ (Flask or
+            # Express, 50000). Each stack is scaffolded AT MOST ONCE per session
+            # (tracked in done_kinds), additively — one never wipes the other.
+            paths = [
+                (c["args"].get("path") or "").lower()
+                for c in calls if c["name"] == "write_file"
+            ]
+            wants_frontend = (
+                any(p.endswith((".jsx", ".tsx")) for p in paths)
+                or any("vite" in p for p in paths)
+                or any(p.startswith("frontend/") for p in paths)
+            )
+            # Backend language: Flask if any Python signal, else Express (JS).
+            wants_flask = any(
+                p == "app.py" or p.endswith("/app.py")
+                or "requirements.txt" in p or p.endswith(".py")
+                for p in paths
+            )
+            wants_express = (not wants_flask) and any(
+                p == "server.js" or p.endswith("/server.js")
+                or p.startswith("backend/")
+                for p in paths
+            )
+            plan = [("frontend", wants_frontend),
+                    ("backend-flask", wants_flask),
+                    ("backend-express", wants_express)]
+            for kind, wanted in plan:
+                if wanted and kind not in done_kinds:
+                    yield {"type": "status", "text": f"Setting up {kind}…"}
                     sc = await workspace_ops.ensure_scaffold(kind)
                     OBSERVABILITY.record_step("scaffold", f"{kind}: {sc.get('scaffolded')}")
-                    scaffolded = True
-                    scaffold_kind = kind
+                    done_kinds.add(kind)
+                    if scaffold_kind is None:
+                        scaffold_kind = kind
+                        meta["primary_scaffold_kind"] = kind
 
             # Execute each tool call, recording it for observability.
             for call in calls:
@@ -385,12 +454,17 @@ async def _run_turn(session: str, message: str):
                 t0 = time.perf_counter()
                 ok = True
                 if name == "write_file":
-                    # Safety net: never let the model overwrite the scaffolded
-                    # template's build/config files — that's what breaks the
-                    # build (e.g. a postcss.config.js importing tailwind that
-                    # isn't installed). Skip them for a vite-react project.
+                    # Safety net: protect the scaffolded frontend build/config
+                    # files (package.json, vite.config.js, main.jsx, index.html)
+                    # ONLY WHILE THEY ARE VALID. If the scaffold is missing or the
+                    # file is broken (e.g. package.json with no `dev` script), we
+                    # ALLOW the write so it can be repaired — otherwise the guard
+                    # traps the candidate in ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND /
+                    # `Command "dev" not found` with no way out.
                     _p = (args.get("path") or "").lower().lstrip("./")
-                    if scaffold_kind == "vite-react" and _p in _PROTECTED_REACT_FILES:
+                    _pf = _p[len("frontend/"):] if _p.startswith("frontend/") else _p
+                    _is_plumbing = _pf in _PROTECTED_REACT_FILES
+                    if _is_plumbing and workspace_ops.plumbing_is_valid(args.get("path") or ""):
                         result = {"path": args.get("path"), "ok": True,
                                   "skipped": "protected template file"}
                         files_written.append(result)

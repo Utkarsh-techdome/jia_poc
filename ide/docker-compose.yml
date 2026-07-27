@@ -20,10 +20,10 @@ services:
     ports:
       - "8443:8080"          # host 8443 -> code-server 8080
       # Preview ports for running candidate apps (open http://localhost:<port>):
-      #   5173 = Vite/React dev server, 3001 = Next/node, 8000-range for Python.
+      #   5173  = Vite/React frontend dev server
+      #   50000 = backend API (Flask OR Node/Express) — one port for both
       - "5173:5173"
-      - "3001:3001"
-      - "8055:8055"          # generic `serve`/`http-server` preview
+      - "50000:50000"
     environment:
       # Password to log into the IDE UI. Override via ide/.env (PASSWORD=...).
       - PASSWORD=${PASSWORD:-interview123}
@@ -40,23 +40,30 @@ services:
     # persisted "last folder" and DEFAULT_WORKSPACE, so the explorer is rooted
     # at JIA and the home-dir dotfiles (.bashrc, .profile, .local) can never
     # appear — they live outside the opened folder.
-    # chown the node_modules named volume (mounts root-owned) to coder, THEN
-    # start code-server. `coder` has passwordless sudo in this image.
+    # Startup: chown the two node_modules volumes to coder (+ their parent folders)
+    # and seed a pnpm store INSIDE each. pnpm hard-links only WITHIN one filesystem,
+    # and ~/JIA is a Windows 9p bind mount where hard-links/renames fail
+    # (ERR_PNPM_EACCES). Mounting a real ext4 volume at each project's
+    # node_modules — with a co-located seeded store — makes installs hard-link in
+    # ~1-2s. The frontend/ and backend/ folders show up (empty) at start; the IDE
+    # explorer hides them until they contain files (see product/settings.json).
+    # `coder` has passwordless sudo in this image.
     entrypoint:
       - "bash"
       - "-c"
-      - "sudo chown coder:coder /home/coder/JIA/node_modules 2>/dev/null || true; exec /usr/bin/entrypoint.sh --bind-addr 0.0.0.0:8080 --auth password --app-name JIA /home/coder/JIA"
+      - "for d in frontend backend; do sudo chown coder:coder /home/coder/JIA/$$d 2>/dev/null || true; sudo chown coder:coder /home/coder/JIA/$$d/node_modules; mkdir -p /home/coder/JIA/$$d/node_modules/.pnpm-store; if [ ! -d /home/coder/JIA/$$d/node_modules/.pnpm-store/v10 ]; then cp -a /opt/pnpm-store-warm/. /home/coder/JIA/$$d/node_modules/.pnpm-store/ && echo \"seeded $$d\"; fi; done; exec /usr/bin/entrypoint.sh --bind-addr 0.0.0.0:8080 --auth password --app-name JIA /home/coder/JIA"
     command: []
     volumes:
       # The candidate's SOURCE files (persist + visible on host).
       - ./JIA:/home/coder/JIA
-      # node_modules lives on a Docker NAMED VOLUME (real Linux fs), NOT the
-      # Windows bind mount. pnpm's hard-links + atomic renames fail on Windows
-      # bind mounts (ERR_PNPM_EACCES / no store reuse); a named volume fixes
-      # both — installs are fast and hard-link from the warmed store.
-      - jia_node_modules:/home/coder/JIA/node_modules
+      # node_modules for each stack on real ext4 volumes, mounted OVER the
+      # bind-mount subpaths (pnpm hard-links/renames fail on the Windows 9p mount).
+      # Each holds its own seeded .pnpm-store so installs hard-link fast.
+      - jia_frontend_nm:/home/coder/JIA/frontend/node_modules
+      - jia_backend_nm:/home/coder/JIA/backend/node_modules
       - ./product/settings.json:/home/coder/.local/share/code-server/User/settings.json
     restart: unless-stopped
 
 volumes:
-  jia_node_modules:
+  jia_frontend_nm:
+  jia_backend_nm:

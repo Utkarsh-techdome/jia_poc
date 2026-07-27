@@ -1,5 +1,8 @@
 {
   "workbench.startupEditor": "none",
+  "window.restoreWindows": "none",
+  "workbench.editor.restorePreviousSession": false,
+  "workbench.editor.restoreViewState": false,
   "window.title": "JIA IDE${separator}${activeEditorShort}",
   "workbench.editor.empty.hint": "hidden",
   "workbench.tips.enabled": false,

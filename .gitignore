@@ -22,10 +22,13 @@ build/
 npm-debug.log*
 
 # ── Runtime output (regenerated; never commit) ──
+# NOTE: .gitignore does NOT support inline (end-of-line) comments — the text
+# after the path becomes part of the pattern. Keep every comment on its own line.
 backend/logs/
 backend/results/
 ide/ide-data/
-ide/JIA/            # candidate workspace — cleared fresh each session
+# candidate workspace — cleared fresh each session (node_modules etc. live here)
+ide/JIA/
 
 # ── Editor / OS ──
 .vscode/
